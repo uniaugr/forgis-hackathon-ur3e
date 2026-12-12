@@ -42,14 +42,14 @@
 
       <form id="labels" class="details">
         <h2>Piece details</h2>
-        <label>Color (optional)
-          <select name="color">
-            <option value="">Choose color</option>
-            <option value="blue">Blue</option>
-            <option value="black">Black</option>
-            <option value="beige">Beige</option>
-          </select>
-        </label>
+        <fieldset class="color">
+          <legend>Color</legend>
+          <div class="color-options">
+            <label class="check"><input type="radio" name="color" value="blue" required checked> Blue</label>
+            <label class="check"><input type="radio" name="color" value="black"> Black</label>
+            <label class="check"><input type="radio" name="color" value="beige"> Beige</label>
+          </div>
+        </fieldset>
         <label class="check"><input type="checkbox" name="defective"> Defective</label>
         <label class="check"><input type="checkbox" name="validation"> Validation set</label>
         <button id="save" type="submit" class="primary" disabled>Save pair</button>

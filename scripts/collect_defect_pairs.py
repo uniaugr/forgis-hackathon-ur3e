@@ -112,8 +112,8 @@ class PairCollector:
         if not isinstance(defective, bool) or not isinstance(validation, bool):
             raise ValueError("Defective and Validation set must each be checked or unchecked.")
         color = labels.get("color")
-        if color is not None and color not in COLORS:
-            raise ValueError("Choose a valid color or leave it blank.")
+        if color not in COLORS:
+            raise ValueError("Choose one color: Blue, Black, or Beige.")
         metadata = {
             "schema_version": 2,
             "pair_id": pair_id,

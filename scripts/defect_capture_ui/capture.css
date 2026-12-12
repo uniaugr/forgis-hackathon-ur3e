@@ -18,11 +18,10 @@ h1, h2, h3, p { margin: 0; }
 h1 { font-size: clamp(1.9rem, 4vw, 2.8rem); letter-spacing: -.05em; line-height: 1.08; }
 h2 { font-size: 1.1rem; letter-spacing: -.02em; }
 h3 { font-size: .98rem; }
-button, input, select { font: inherit; }
-button, input, select { min-height: 42px; border-radius: 7px; }
-button { font-weight: 650; cursor: pointer; }
+button, input { font: inherit; }
+button { min-height: 42px; border-radius: 7px; font-weight: 650; cursor: pointer; }
 button:disabled { cursor: default; opacity: .51; }
-button:focus-visible, input:focus-visible, select:focus-visible {
+button:focus-visible, input:focus-visible {
   outline: 2px solid #277e5c;
   outline-offset: 3px;
 }
@@ -76,19 +75,16 @@ main { padding-block: clamp(25px, 5vw, 52px) 32px; }
 
 .details { display: grid; gap: 13px; padding: 18px; }
 .details h2 { margin-bottom: 1px; }
-label { display: grid; gap: 5px; font-size: .78rem; font-weight: 650; }
-input, select {
-  width: 100%;
-  min-width: 0;
-  border: 1px solid #cddacf;
-  color: #182720;
-  background: #fffefa;
-  padding: 7px 9px;
-  font-size: .88rem;
-}
-select { padding-right: 5px; }
+label, legend { font-size: .78rem; font-weight: 650; }
 .check { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 7px; cursor: pointer; }
-.check input { width: 18px; min-height: auto; height: 18px; margin: 0; accent-color: var(--accent); }
+.check input { flex: 0 0 18px; width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+.color { min-width: 0; margin: 0; padding: 0; border: 0; }
+.color legend { padding: 0; margin-bottom: 5px; }
+.color-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+.color-options .check { padding-inline: 5px; gap: 5px; }
+.color-options input { appearance: none; display: grid; place-content: center; border: 1px solid #687b70; border-radius: 4px; cursor: pointer; }
+.color-options input:checked { border-color: var(--accent); background: var(--accent); }
+.color-options input:checked::before { content: ""; width: 8px; height: 4px; border: solid #fff; border-width: 0 0 2px 2px; transform: rotate(-45deg); }
 .primary { width: 100%; margin-top: 4px; }
 .feedback { padding: 12px 14px; border: 1px solid #bddcc6; background: var(--mint); color: #174b34; border-radius: 8px; font-size: .88rem; overflow-wrap: anywhere; }
 .feedback[data-state="error"] { color: #862e21; background: #fff1e9; border-color: #edcdba; }

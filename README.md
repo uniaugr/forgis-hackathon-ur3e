@@ -46,7 +46,7 @@ uv run --env-file .env python scripts/collect_defect_pairs.py
 
 Open [the local collector](http://127.0.0.1:8095). Hold the terminal block in the gripper toward the head camera and use **Preview both cameras** to check that the head camera (`cam2`) sees the front and the wrist camera (`cam1`) sees the back. **Capture both views** requests one frame from each camera in parallel. Review the stills and retake both if needed.
 
-Tick **Defective** for a damaged piece and **Validation set** to reserve a piece for validation. Color is optional. Both checkboxes clear after saving. Use the same validation choice for all repeats of a physical piece. An unchecked Validation set box saves the pair as unassigned.
+Choose one color. Blue is selected when the page opens, and the current color carries over to the next pair. Tick **Defective** for a damaged piece and **Validation set** to reserve a piece for validation. Both of those checkboxes clear after saving. Use the same validation choice for all repeats of a physical piece. An unchecked Validation set box saves the pair as unassigned.
 
 The collector reads camera frames only. Each saved pair has an automatic name based on its UTC capture time and a unique suffix. Its folder under `captures/defect-pairs/` contains the original `front.jpg` and `back.jpg` and a `metadata.json` with labels, camera names, and capture times.
 

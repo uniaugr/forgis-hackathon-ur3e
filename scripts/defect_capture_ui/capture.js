@@ -81,7 +81,7 @@ function render() {
   clearButton.hidden = !pair;
   clearButton.disabled = busy;
 
-  for (const field of form.querySelectorAll("input, select")) field.disabled = saving;
+  for (const field of form.querySelectorAll("input")) field.disabled = saving;
 }
 
 async function errorMessage(response) {
@@ -165,7 +165,7 @@ async function savePair(event) {
   stopPreview();
   saving = true;
   const labels = {
-    color: form.elements.color.value || null,
+    color: form.elements.color.value,
     defective: form.elements.defective.checked,
     validation: form.elements.validation.checked,
   };

@@ -36,6 +36,10 @@ class PairCollectorTest(unittest.TestCase):
                 **collector.capture_pair(),
                 "labels": {"defective": True, "validation": True},
             }
+            with self.assertRaisesRegex(ValueError, "Choose one color"):
+                collector.save(payload)
+            self.assertEqual(collector.count(), 0)
+            payload["labels"]["color"] = "black"
             result = collector.save(payload)
             pair = Path(result["path"])
             self.assertEqual((pair / "front.jpg").read_bytes(), head)
@@ -45,7 +49,7 @@ class PairCollectorTest(unittest.TestCase):
             self.assertEqual(metadata["pair_id"], pair.name)
             self.assertEqual(metadata["condition"], "defective")
             self.assertEqual(metadata["split"], "validation")
-            self.assertIsNone(metadata["color"])
+            self.assertEqual(metadata["color"], "black")
             self.assertEqual(metadata["views"]["front"]["camera"], "cam2")
             self.assertEqual(metadata["views"]["back"]["camera"], "cam1")
             self.assertEqual(collector.save(payload)["count"], 1)
