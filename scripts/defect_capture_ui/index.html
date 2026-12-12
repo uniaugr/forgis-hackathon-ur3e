@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Terminal block capture</title>
+  <link rel="stylesheet" href="/capture.css">
+  <script src="/capture.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <span class="product"><span class="mark" aria-hidden="true"></span> Switchgear inspection</span>
+      <span id="camera-status" class="status" data-state="idle">Starting camera interface</span>
+    </div>
+  </header>
+  <main>
+    <div class="intro">
+      <div>
+        <h1>Capture an image pair</h1>
+        <p>Hold the piece up toward the head camera. Keep it steady while both cameras capture.</p>
+      </div>
+      <div class="counter"><strong id="pair-count">—</strong><span>Saved pairs</span></div>
+    </div>
+    <div class="workspace">
+      <section class="capture-panel" aria-label="Camera views">
+        <header class="section-title">
+          <h2>Camera views</h2>
+          <div class="capture-actions">
+            <button type="button" id="clear" class="text-button" hidden>Clear captures</button>
+            <span id="capture-progress" class="count" aria-live="polite">0 of 2 captured</span>
+          </div>
+        </header>
+        <div class="views" id="views"></div>
+        <div class="pair-controls">
+          <button type="button" id="preview" class="preview" aria-pressed="false" disabled>Preview both cameras</button>
+          <button type="button" id="capture" class="capture" disabled>Capture both views</button>
+        </div>
+        <p id="camera-error" class="camera-tip error-text" role="status" hidden></p>
+        <p class="camera-tip">Check that the screws, housing and rail feet are sharp and visible across the two views.</p>
+      </section>
+
+      <form id="labels" class="details">
+        <h2>Piece details</h2>
+        <label>Piece ID
+          <input name="piece_id" placeholder="e.g. RS-BLUE-01" maxlength="80" required>
+        </label>
+        <p class="field-help">Reuse the ID for every capture of this piece.</p>
+        <div class="fields">
+          <label>Geometry
+            <select name="geometry" required>
+              <option value="">Choose geometry</option>
+              <option value="rs_pro_878_7496">RS PRO 878-7496</option>
+              <option value="wieland_wtn_4">Wieland WTN 4</option>
+            </select>
+          </label>
+          <label>Color
+            <select name="color" required>
+              <option value="">Choose color</option>
+              <option value="blue">Blue</option>
+              <option value="black">Black</option>
+              <option value="beige">Beige</option>
+            </select>
+          </label>
+        </div>
+        <label>Condition
+          <select name="condition" required>
+            <option value="">Choose condition</option>
+            <option value="good">Good</option>
+            <option value="defective">Defective</option>
+            <option value="uncertain">Uncertain</option>
+          </select>
+        </label>
+        <label id="defect-field" hidden>Defect type
+          <select name="defect_type">
+            <option value="">Choose defect</option>
+            <option value="missing_clamp_screw">Missing clamp screw</option>
+            <option value="cracked_side">Cracked side</option>
+            <option value="snapped_rail_foot">Snapped rail foot</option>
+            <option value="other">Other defect</option>
+          </select>
+        </label>
+        <div class="fields">
+          <label>Session
+            <input name="session" maxlength="80" required>
+          </label>
+          <label>Dataset split
+            <select name="split">
+              <option value="unassigned">Unassigned</option>
+              <option value="train">Train</option>
+              <option value="validation">Validation</option>
+              <option value="test">Test</option>
+            </select>
+          </label>
+        </div>
+        <button id="save" type="submit" class="primary" disabled>Save pair</button>
+        <div class="feedback" id="feedback" role="status" hidden></div>
+      </form>
+    </div>
+    <footer>
+      <span>Local capture folder</span>
+      <code id="output">Loading…</code>
+    </footer>
+  </main>
+
+  <template id="view-template">
+    <article class="view">
+      <header class="view-head">
+        <h3></h3>
+        <span class="view-status">Waiting</span>
+      </header>
+      <div class="frame">
+        <div class="empty"><span aria-hidden="true"></span><p>Waiting for camera frame</p></div>
+        <img alt="" hidden>
+      </div>
+      <p class="capture-info"></p>
+    </article>
+  </template>
+</body>
+</html>
