@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Launch NVIDIA Isaac GR00T N1.7 fine-tuning on a Brev GPU instance.
+#
+# Prerequisites on the Brev GPU machine:
+#   1. Clone NVIDIA/Isaac-GR00T and install its environment (set ISAAC_GROOT_DIR if not ~/Isaac-GR00T).
+#   2. Export your sim + real episodes into a LeRobot v2.1 dataset with scripts/lerobot_export.py.
+#
+# Usage:
+#   ./scripts/train_gr00t_n17.sh datasets/mixed_ur3 checkpoints/ur3_groot_n17
+#
+# Optional env overrides:
+#   BASE_MODEL=nvidia/GR00T-N1.7-3B  BATCH_SIZE=32  MAX_STEPS=10000
+#   GROOT_ACTION_HORIZON=16          NUM_GPUS=1     ISAAC_GROOT_DIR=~/Isaac-GR00T
+set -euo pipefail
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: $0 <dataset_dir> [output_dir]" >&2
+  exit 2
+fi
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DATASET_DIR="$(cd "$1" && pwd)"
+OUTPUT_DIR="${2:-${REPO_ROOT}/checkpoints/ur3_groot_n17}"
+
+ISAAC_GROOT_DIR="${ISAAC_GROOT_DIR:-$HOME/Isaac-GR00T}"
+BASE_MODEL="${BASE_MODEL:-nvidia/GR00T-N1.7-3B}"
+BATCH_SIZE="${BATCH_SIZE:-32}"
+MAX_STEPS="${MAX_STEPS:-10000}"
+NUM_GPUS="${NUM_GPUS:-1}"
+MODALITY_CONFIG="${REPO_ROOT}/config/gr00t_ur3_modality.py"
+
+echo "==> Validating LeRobot v2.1 + GR00T dataset: ${DATASET_DIR}"
+if command -v uv >/dev/null 2>&1 && [[ -f "${REPO_ROOT}/pyproject.toml" ]]; then
+  (cd "${REPO_ROOT}" && uv run python scripts/lerobot_export.py validate "${DATASET_DIR}")
+else
+  python3 "${REPO_ROOT}/scripts/lerobot_export.py" validate "${DATASET_DIR}"
+fi
+
+FINETUNE_SCRIPT="${ISAAC_GROOT_DIR}/gr00t/experiment/launch_finetune.py"
+if [[ ! -f "${FINETUNE_SCRIPT}" ]]; then
+  echo "ERROR: ${FINETUNE_SCRIPT} not found. Set ISAAC_GROOT_DIR to your NVIDIA/Isaac-GR00T checkout." >&2
+  exit 1
+fi
+
+echo "==> Starting GR00T N1.7 fine-tuning"
+echo "    model:    ${BASE_MODEL}"
+echo "    dataset:  ${DATASET_DIR}"
+echo "    modality: ${MODALITY_CONFIG}"
+echo "    output:   ${OUTPUT_DIR}"
+
+python3 "${FINETUNE_SCRIPT}" \
+  --base-model-path "${BASE_MODEL}" \
+  --dataset-path "${DATASET_DIR}" \
+  --embodiment-tag NEW_EMBODIMENT \
+  --modality-config-path "${MODALITY_CONFIG}" \
+  --output-dir "${OUTPUT_DIR}" \
+  --num-gpus "${NUM_GPUS}" \
+  --global-batch-size "${BATCH_SIZE}" \
+  --max-steps "${MAX_STEPS}"

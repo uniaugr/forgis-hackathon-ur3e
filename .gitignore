@@ -233,3 +233,7 @@ examples/
 # camera images and other local captures
 captures/
 *.jpg
+# exported LeRobot datasets, sim rollouts, and model checkpoints
+datasets/
+sim_rollouts/
+checkpoints/

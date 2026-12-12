@@ -2,6 +2,16 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
+## 2026-12-12: shared LeRobot v2.1 + GR00T N1.7 data pipeline (Joseph)
+- Diagnosed the low-z stop in freedrive via `watch_state.py`: stays in `freedrive` at `z=+0.048 m`, trips UR safety
+  violation (`mode=error`) by `z=+0.015 m` (joints away from limits). Needs organiser pendant adjustment or crate riser.
+- Added `scripts/lerobot_export.py` (`LeRobotV2Writer`, `convert-real`, `convert-npz`, `merge`, `validate`),
+  `config/gr00t_ur3_modality.py`, `scripts/train_gr00t_n17.sh`, `docs/data-pipeline.md`, and offline tests in
+  `tests/test_lerobot_export.py` (all passing).
+- Added `pyarrow`, `av`, `mcap`, and `mcap-ros2-support` to `pyproject.toml` / `uv.lock`.
+- Next: connect Isaac Sim rollouts on Brev (and real `cell_api` picks once workspace/z-limit is settled) to the shared
+  LeRobot v2.1 dataset and run the first GR00T N1.7 fine-tune.
+
 ## 2026-12-12: keyboard teleop prepared (Joseph)
 - Added `scripts/keyboard_teleop.py` (Cartesian keyboard control through the cell's servo, plus recording keys),
   `scripts/ur_kinematics.py` and `scripts/check_kinematics.py`. See [teleop.md](teleop.md).
