@@ -7,10 +7,10 @@
                   count the pieces of each colour in the grey box
         CHOOSE    1. the colour still requested the most (and seen in the box)   2. else the needed colour seen the most
                   3. else: nothing usable is visible -> NEEDS_RESET (reset logic is a hook, not written yet)
-        HOVER     IK to the grey box centre, 3 cm above its rim
+        HOVER     IK to the grey box centre, 17 cm above its floor (tool z 0.182 m)
         PICK      ask the VLA (GR00T) to grasp that colour, then ALWAYS return to the hover pose
                   failed -> open gripper, retry (re-observe, colour re-chosen; a colour that fails twice is deprioritised)
-        CHECK     held piece goes to the head camera (taught pose); Qwen inspector: colour + defect -> kit | reject | back
+        CHECK     held piece goes to the fixed check position (always IK; not decided yet); Qwen inspector: colour + defect -> kit | reject | back
         PLACE     to the centre of the destination box, drop, then return to the hover pose above the grey box
 
 Pieces (each one a plain class you can swap or test alone):
@@ -29,7 +29,7 @@ Run:
   python scripts/kitting_pipeline.py ... --execute                                        # moves the arm (see below)
 
 SAFETY (CLAUDE.md applies): --execute needs config/workspace_box.json (or --box), taught stations, the camera calibration
-(config/overhead_homography.json), a taught inspect pose, and "someone at the emergency stop" confirmed at the prompt;
+(config/overhead_homography.json), a decided check position (inspect_xyz), and "someone at the emergency stop" confirmed at the prompt;
 Ctrl-C calls cell.stop(); a box detected far from where it should be, an IK or a safety failure aborts the run instead
 of improvising. Teleop or touching a part during a run disqualifies that run: no human input once started.
 """
@@ -100,15 +100,26 @@ class Stations:
     release_clearance_m: float = 0.03  # tool z above a container's rim when the block is let go
     yaw: float = YAW_POLICY_START  # tool heading kept for the whole run (what the policy was trained on)
     min_tool_z: float = 0.012  # the tool tip never below this (table / crate floor)
-    hover_above_rim_m: float = 0.03  # "3 cm high": tool z above the grey box rim while hovering over its centre
-    inspect_joints: tuple[float, ...] | None = None  # taught pose that shows the held piece to the head camera
+    source_floor_z: float = 0.012  # top of the grey box floor
+    hover_height_m: float = 0.17  # hover over the grey box centre: tool z = floor + 0.17 m (= 0.182; the sim demos start at 0.19 +-0.01)
+    inspect_xyz: tuple[float, float, float] | None = None  # CHECK position (tool tip, base frame): NOT DECIDED YET. Always reached by IK
+    inspect_yaw: float | None = None  # tool heading at the check position; default: the run's `yaw`
+    inspect_quat: tuple[float, float, float, float] | None = None  # optional full orientation [qx qy qz qw] if the camera needs a tilt
     observe_joints: tuple[float, ...] | None = None  # taught pose with the arm out of the head camera's view; default: home
     home_joints: tuple[float, ...] | None = None  # default: MotionPrimitives' taught home
     calibrated: bool = False  # True once config/stations.json has measured values
 
     @property
     def hover_z(self) -> float:
-        return self.source_top_z + self.hover_above_rim_m
+        return self.source_floor_z + self.hover_height_m
+
+    def inspect_T(self) -> np.ndarray | None:
+        """The fixed check pose as a 4x4, or None while it is not decided."""
+        if self.inspect_xyz is None:
+            return None
+        if self.inspect_quat is not None:
+            return kin.pose_to_T([*self.inspect_xyz, *self.inspect_quat])
+        return ik.tool_down_T(self.inspect_xyz, self.yaw if self.inspect_yaw is None else self.inspect_yaw)
 
     @classmethod
     def load(cls, layout: Path = REPO / "config" / "sim_layout.json", taught: Path = REPO / "config" / "stations.json") -> "Stations":
@@ -124,13 +135,14 @@ class Stations:
                 kit_top_z=top(lay["kit_bin"]),
                 reject_top_z=top(lay["reject_bin"]),
                 start_z=float(lay["start"]["z_m"]),
+                source_floor_z=float(lay["source_crate"]["floor_thickness"]),
             )
         except (OSError, KeyError, ValueError):
             pass
         if Path(taught).exists():
             data = json.loads(Path(taught).read_text())
             data.pop("_note", None)
-            for key in ("source_xy", "kit_xy", "reject_xy", "inspect_joints", "observe_joints", "home_joints"):
+            for key in ("source_xy", "kit_xy", "reject_xy", "inspect_xyz", "inspect_quat", "observe_joints", "home_joints"):
                 if data.get(key) is not None:
                     data[key] = tuple(data[key])
             for key, value in data.items():
@@ -217,6 +229,13 @@ class Arm:
                     self.check_points(ik.sample_path_cartesian([q], self.offset), f"{name} {what}")
                 except (ik.IKError, SafetyError) as exc:
                     problems.append(f"{name} {what} z={z:.3f}: {exc}")
+        T = st.inspect_T()
+        if T is not None:
+            try:
+                q = ik.solve(T, self.offset, q0, self.jmin, self.jmax)
+                self.check_points(ik.sample_path_cartesian([q], self.offset), "check position")
+            except (ik.IKError, SafetyError) as exc:
+                problems.append(f"check position {np.round(T[:3, 3], 3).tolist()}: {exc}")
         return problems
 
     def is_tool_down(self, tol_deg: float = 8.0) -> bool:
@@ -235,6 +254,16 @@ class Arm:
         self.joint_to_pose((*goal[:2], transit_z), what=f"{what}: transfer")
         if goal[2] < transit_z - 0.005:
             self.line_to(goal, what=f"{what}: descend")
+
+    def go_T(self, T: np.ndarray, what: str) -> None:
+        """Always by IK: solve the pose (nearest branch to where the arm is), then the same safe transit as `go`:
+        straight up to travel height if the tool is down and low, then a verified joint-space transfer."""
+        T = np.asarray(T, float)
+        if self.is_tool_down() and self.tcp_xyz()[2] < self.st.travel_z - 0.01:
+            self.line_to((*self.tcp_xyz()[:2], self.st.travel_z), what=f"{what}: rise")
+        q = ik.solve(T, self.offset, self.q(), self.jmin, self.jmax)  # IKError if unreachable
+        self.check_points(ik.sample_path_cartesian([q], self.offset), what)
+        self.joint_to(q, what)
 
     def go_joints(self, q, what: str) -> None:
         """Same, to a taught joint pose (observe / inspect): rise first if the tool is down and low."""
@@ -557,11 +586,11 @@ class KittingRun:
         self.arm.go((*scene.source_xy, self.arm.st.hover_z), "hover above the grey box")
 
     def _inspect_pose(self) -> None:
-        st = self.arm.st
-        if st.inspect_joints is not None:
-            self.arm.go_joints(st.inspect_joints, "to the head camera")
+        T = self.arm.st.inspect_T()
+        if T is None:
+            self.log.event("check_pose", note="the check position is not decided yet: inspecting from where the arm is")
         else:
-            self.log.event("inspect_pose", note="no taught head-camera pose: inspecting from where the arm is")
+            self.arm.go_T(T, "to the check position")
 
     def _drop_at(self, xy, top_z: float, what: str) -> None:
         st, arm = self.arm.st, self.arm
@@ -575,8 +604,8 @@ class KittingRun:
         self.log.event("start", need=dict(self.need))
         try:
             self.arm.ready()
-            if cfg.require_inspect_pose and self.arm.st.inspect_joints is None:
-                raise SafetyError("no head-camera inspect pose taught (config/stations.json: inspect_joints)")
+            if cfg.require_inspect_pose and self.arm.st.inspect_xyz is None:
+                raise SafetyError("the check position is not decided yet (config/stations.json: inspect_xyz)")
             while sum(self.remaining.values()) > 0:
                 if self.stop.is_set():
                     return self._end(Phase.STOPPED, False, "stop requested")
@@ -736,8 +765,8 @@ def main(argv=None) -> int:
                 sys.exit("no workspace box: run scripts/measure_workspace.py first (or --box). Refusing to move the arm.")
             if not stations.calibrated:
                 sys.exit("config/stations.json is missing: the bin positions are still the sim twin's. Teach them first (docs/pipeline.md).")
-            if stations.inspect_joints is None:
-                sys.exit("config/stations.json has no inspect_joints: teach the pose that shows the held piece to the head camera.")
+            if stations.inspect_xyz is None:
+                sys.exit("the check position is not decided yet: set inspect_xyz (and inspect_yaw) in config/stations.json.")
             if args.vision == "none" or (args.vision == "auto" and not HOMOGRAPHY_FILE.exists()):
                 sys.exit("no camera calibration: run scripts/calibrate_overhead.py first. Refusing to move the arm.")
             if input("Someone at the emergency stop and the area clear? Enter to start, anything else + Enter quits: ").strip():

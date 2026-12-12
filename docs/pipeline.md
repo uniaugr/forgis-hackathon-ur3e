@@ -11,10 +11,10 @@ Built on the teammates' `scripts/motion_primitives.py` (taught home, `move_j`), 
    CHOOSE   1. the colour requested the most that is seen in the box (ties: the more visible one)
             2. else the NEEDED colour seen the most
             3. else NEEDS_RESET (hook, not written: the run stops with a clear reason)
-   HOVER    IK to the grey box centre, 3 cm above its rim (tool down)
+   HOVER    IK to the grey box centre, 17 cm above its floor (tool z 0.182 m, tool down)
    PICK     the VLA grasps that colour; then ALWAYS back to the hover pose
             failed -> gripper open, retry from OBSERVE (colour re-chosen; a colour failing twice in a row is deprioritised)
-   CHECK    held piece to the head camera (taught pose) -> Qwen: colour + defect -> kit | reject | return_to_source
+   CHECK    held piece to the fixed check position (always by IK; position NOT DECIDED YET) -> Qwen: colour + defect -> kit | reject | return_to_source
    PLACE    centre of the destination box (as detected), drop, back to the hover pose above the grey box
 ```
 Pieces are counted by the colour the inspector reports, not the one asked for. Inspector errors fail safe: reject bin.
@@ -46,14 +46,19 @@ python scripts/kitting_pipeline.py --sim --instruction "3 blue, 1 black, 1 beige
 CELL_TOKEN=... python scripts/kitting_pipeline.py --instruction "..." --picker groot --inspector http   # DRY RUN, live reads only
 CELL_TOKEN=... python scripts/kitting_pipeline.py --instruction "..." --execute                         # moves the arm
 ```
-`--execute` needs: `config/workspace_box.json`, `config/stations.json` (incl. `inspect_joints`), `config/overhead_homography.json`,
+`--execute` needs: `config/workspace_box.json`, `config/stations.json` (incl. `inspect_xyz`), `config/overhead_homography.json`,
 and "someone at the emergency stop". Dry run simulates every motion on a virtual copy of the arm (`scripts/fake_cell.py`).
 Outputs: `runs/<ts>/events.jsonl` and `runs/<ts>/status.json` (phase, counts, elapsed; poll it from a UI).
 
 ## Open questions / before the first real run
-- "3 cm high" is read as 3 cm above the grey box rim (`hover_above_rim_m`, tool z 0.157 m). The sim demos start at z = 0.19 m
-  (+-1 cm), so the policy has only seen that height: either set `hover_above_rim_m` to 0.063 or regenerate data from the hover pose.
-- "Head camera" is read as cam2 (overhead, on the mast). The taught `inspect_joints` pose holds the piece in its view.
-- Teach `config/stations.json` (source/kit/reject xy, rim heights, `inspect_joints`, optional `observe_joints`), calibrate the camera.
+- **Hover height**: 17 cm is measured from the grey box *floor* (tool z = 0.012 + 0.17 = 0.182 m), which is inside the sim demos' start
+  height (0.19 +- 0.01). Measured from the rim it would be z = 0.297 m, and the UR3 cannot reach above ~0.20 m over the crate
+  with the tool down (checked with IK). `hover_height_m` / `source_floor_z` in `config/stations.json`.
+- **Check position**: not decided. `inspect_xyz` (+ `inspect_yaw`, or a full `inspect_quat` for a tilted tool) in `config/stations.json`;
+  it is always reached by IK (`Arm.go_T`: rise if low, solve, verified joint transfer) and is part of the pre-flight reachability check.
+  Until it is set, `--execute` refuses; dry run / `--sim` check from wherever the arm is and log a note. Pick it so the held piece
+  is in cam2's view (and in reach: tool-down height must be <= ~0.20 m near the crate, more nearer the base).
+- "Head camera" is read as cam2 (overhead, on the mast).
+- Teach `config/stations.json` (source/kit/reject xy, rim heights, `inspect_xyz`, optional `observe_joints`), calibrate the camera.
 - Reset logic (NEEDS_RESET) is a stub: `NoReset` never resets.
 - Nothing here has moved the real arm. Tests: `tests/test_ur_ik.py`, `tests/test_kitting_pipeline.py` (offline).

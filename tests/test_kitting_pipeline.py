@@ -331,14 +331,14 @@ class RecordingPicker:
         return res
 
 
-def test_vla_is_called_from_the_hover_pose_3cm_above_the_box_and_arm_returns_there():
+def test_vla_is_called_from_the_hover_pose_17cm_above_the_box_floor_and_arm_returns_there():
     st, cell, arm = make()
     picker = RecordingPicker(arm)
     res = kp.KittingRun(arm, picker, kp.NullInspector(), {"blue": 3, "black": 1, "beige": 1}).run()
     assert res.success, res.reason
     assert picker.colors[0] == "blue"
     for p in picker.at_pick:
-        assert np.allclose(p[:2], st.source_xy, atol=1e-4) and p[2] == pytest.approx(st.source_top_z + 0.03, abs=1e-4)
+        assert np.allclose(p[:2], st.source_xy, atol=1e-4) and p[2] == pytest.approx(0.012 + 0.17, abs=1e-4)
     end = arm.tcp_xyz()
     assert np.allclose(end[:2], st.source_xy, atol=1e-4) and end[2] == pytest.approx(st.hover_z, abs=1e-4)
 
@@ -352,22 +352,51 @@ def test_failed_grasp_returns_to_hover_and_retries():
     assert not cell.releases or len(cell.releases) == 1  # only the successful piece was dropped (in the kit)
 
 
-def test_inspect_pose_is_visited_between_pick_and_place_when_taught():
+def test_hover_height_is_17cm_above_the_floor_and_reachable():
     st, cell, arm = make()
-    st.inspect_joints = tuple(np.array(HOME) + [0.2, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert st.hover_z == pytest.approx(0.182)
+    ik.solve(ik.tool_down_T([*st.source_xy, st.hover_z], st.yaw), arm.offset, arm.q())
+    assert arm.preflight() == []
+
+
+def test_check_position_is_always_reached_by_ik_between_pick_and_place():
+    st, cell, arm = make()
+    st.inspect_xyz = (0.30, -0.12, 0.19)
     st.observe_joints = HOME
+    target = ik.tool_down_T(st.inspect_xyz, st.yaw)
     res = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}).run()
     assert res.success
-    joint_moves = [d for k, d in cell.log if k == "move_j"]
-    assert any(np.allclose(d, st.inspect_joints, atol=1e-6) for d in joint_moves)
-    kinds = [k for k, _ in cell.log]
-    assert kinds.index("gripper_close") < next(i for i, (k, d) in enumerate(cell.log) if k == "move_j" and np.allclose(d, st.inspect_joints, atol=1e-6))
+    visits = []  # tool pose after each joint move
+    for k, d in cell.log:
+        if k == "move_j":
+            visits.append(kin.tcp(np.array(d), cell.offset))
+    assert any(np.allclose(T, target, atol=1e-5) for T in visits), "the arm reached the check pose"
+    first_close = [k for k, _ in cell.log].index("gripper_close")
+    idx = next(i for i, (k, d) in enumerate(cell.log) if k == "move_j" and np.allclose(kin.tcp(np.array(d), cell.offset), target, atol=1e-5))
+    assert idx > first_close, "the check comes after the grasp"
+
+
+def test_check_position_can_have_a_tilted_orientation():
+    st, cell, arm = make()
+    R = ik.tool_down_R(st.yaw) @ ik.rotvec_to_R([0.4, 0.0, 0.0])  # tool tilted 23 deg
+    st.inspect_xyz, st.inspect_quat = (0.30, -0.12, 0.19), tuple(ik.R_to_quat_xyzw(R))
+    assert np.allclose(st.inspect_T()[:3, :3], R, atol=1e-9)
+    arm.go_T(st.inspect_T(), "check")
+    assert np.allclose(arm.tcp_T()[:3, :3], R, atol=1e-5)
+
+
+def test_unreachable_check_position_is_caught_by_preflight():
+    st, cell, arm = make()
+    st.inspect_xyz = (1.2, 0.0, 0.2)
+    assert any(p.startswith("check position") for p in arm.preflight())
+    res = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}).run()
+    assert not res.success and "preflight" in res.reason and not any(c[0].startswith("move") for c in cell.log)
 
 
 def test_real_run_requires_an_inspect_pose():
     st, cell, arm = make()
     res = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}, cfg=kp.RunConfig(require_inspect_pose=True)).run()
-    assert not res.success and "inspect pose" in res.reason and not any(c[0].startswith("move") for c in cell.log)
+    assert not res.success and "check position is not decided" in res.reason and not any(c[0].startswith("move") for c in cell.log)
 
 
 class StubScenes:
