@@ -7,7 +7,7 @@ import sys
 
 from cell_api import Cell, CellError
 
-from scripts.motion_primitives import HOME_JOINTS, MotionPrimitives
+from motion_primitives import HOME_JOINTS, MotionPrimitives
 
 
 TEST_SPEED = 0.5  # rad/s
@@ -21,7 +21,7 @@ def main() -> int:
 
     token = os.environ.get("CELL_TOKEN", "").strip()
     if not token:
-        token_file = Path(__file__).resolve().parent.parent / "key.txt"
+        token_file = Path(__file__).resolve().parents[2] / "key.txt"
         try:
             token = token_file.read_text(encoding="utf-8").strip()
         except OSError:
