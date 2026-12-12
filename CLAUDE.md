@@ -11,6 +11,9 @@ A real robot (UR3) is controlled from this code. Read this before running anythi
 - A move waits until done. In your own code catch `KeyboardInterrupt` and call `cell.stop()`: Ctrl-C alone does
   not stop the arm.
 
+- `scripts/keyboard_teleop.py` refuses to move the arm without `config/workspace_box.json`. Don't remove that check.
+  Try new teleop changes with `--dry-run` and `tests/test_teleop_math.py` before the real arm.
+
 ## Secrets
 - The team token is only in the `CELL_TOKEN` environment variable or an untracked `.env`. Never write it into a
   file, a commit, a log, an issue or a chat. The repo is public.

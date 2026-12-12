@@ -62,6 +62,7 @@ Robot `mode` meaning: `ready` fine · `disabled` call `cell.enable()` · `protec
   Meanwhile, dim the light over the table.
 - [ ] **Teleop controller.** Ask the organisers for a DualShock 3 or SpaceMouse for the Jetson, otherwise demonstrations
   are recorded by hand in freedrive (`examples/record_freedrive.py`).
+- [ ] **First real keyboard-teleop run** ([teleop.md](teleop.md)): needs the workspace box first.
 - [ ] Camera calibration (`cell.calibrate`) once exposure/focus are fixed: needs the workspace box.
 
 ## Notes
