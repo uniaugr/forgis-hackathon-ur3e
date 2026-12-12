@@ -26,17 +26,23 @@ The organisers' original material (CAD, challenge docs) is **not** committed: ke
 
 ```bash
 git clone git@github.com:uniaugr/forgis-hackathon-ur3e.git && cd forgis-hackathon-ur3e
-uv sync                                  # Python >= 3.10 and cell_api 0.4.0 (pyproject.toml)
-export CELL_HOST=192.168.252.40          # the cell's gateway on the event Wi-Fi
-export CELL_TOKEN=...                    # ask the team captain. Never commit it
+brew install uv                          # once (macOS); other systems: https://docs.astral.sh/uv/
+uv sync                                  # creates .venv with Python 3.12 + cell_api 0.4.0 (pyproject.toml, uv.lock)
+cp .env.example .env                     # put the team token in .env (gitignored). Ask the team captain
 scripts/fetch_examples.sh                # the organisers' examples into examples/
+uv run --env-file .env python scripts/check_kinematics.py                  # read-only: our scripts read .env
+set -a; source .env; set +a              # or load .env into this terminal, for the organisers' examples:
 uv run python examples/check_cell.py --host "$CELL_HOST" --token "$CELL_TOKEN" --cameras cam1 cam2 --save
 ```
+
+Our scripts read `CELL_HOST` and `CELL_TOKEN` from the environment: run them as
+`uv run --env-file .env python scripts/<script>.py`, or load `.env` into your terminal once as above and drop
+`--env-file`.
 
 `check_cell.py` moves nothing. Anything that moves the arm needs someone at the emergency stop: read
 [CLAUDE.md](CLAUDE.md) first.
 
-No `uv`? `python3 -m venv .venv && source .venv/bin/activate && pip install -e .` works too (Python 3.10+).
+No `uv`? Python 3.10+: `python3 -m venv .venv && source .venv/bin/activate && pip install "cell-api[images] @ https://github.com/corentinplumet/cell-api/archive/refs/tags/v0.4.0.zip"`.
 
 ## Working together
 
