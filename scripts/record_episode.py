@@ -33,9 +33,9 @@ def move_to_grasp_home(cell: Cell) -> None:
 
 
 def select_grasp_name() -> str:
-    names = {"1": "blue", "2": "black", "3": "brow"}
+    names = {"1": "blue", "2": "black", "3": "brown"}
     while True:
-        choice = input("Episode name [1=blue, 2=black, 3=brow]: ").strip()
+        choice = input("Episode name [1=blue, 2=black, 3=brown]: ").strip()
         if choice in names:
             return names[choice]
         print("Enter 1, 2, or 3.")
