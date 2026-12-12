@@ -52,6 +52,7 @@ class PairCollector:
         for image in self.demo_frames.values():
             require_jpeg(image)
         self.cell = None
+        self.cells = {}
         if not demo:
             host, token = os.environ.get("CELL_HOST"), os.environ.get("CELL_TOKEN")
             if not host or not token:
@@ -59,6 +60,7 @@ class PairCollector:
             from cell_api import Cell
 
             self.cell = Cell(host, token, timeout_s=5.0, move_timeout_s=15.0)
+            self.cells = {view: Cell(host, token, timeout_s=5.0) for view in VIEW_CAMERAS}
 
     @property
     def source(self) -> str:
@@ -69,13 +71,13 @@ class PairCollector:
 
     def read_view(self, view: str) -> dict:
         camera = VIEW_CAMERAS[view]
-        if self.cell is None:
+        if not self.cells:
             image = self.demo_frames[view]
         else:
             from cell_api import CellError
 
             try:
-                image = self.cell.image(camera)
+                image = self.cells[view].image(camera)
             except CellError as exc:
                 raise RuntimeError(f"Could not read {camera}. Check the cell connection and try again.") from exc
         captured_at = utc_now()
