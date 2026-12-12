@@ -11,6 +11,18 @@ uv sync
 cp .env.example .env   # add your CELL_TOKEN (never commit .env!)
 ```
 
+## Freedrive and workspace measurement
+
+With the robot stationary and ready, clear the area around the arm and have a second person at the emergency stop.
+
+```bash
+uv run --env-file .env python scripts/measure_workspace.py --who "Your Name"
+```
+
+Type `go` when prompted to enter freedrive. Press Enter to capture a tool point and `u` to undo a point. After
+capturing at least two points beyond the starting position, press `q` to exit freedrive and save the workspace box
+to `config/workspace_box.json` and `config/workspace.yaml`. Press Ctrl+C to cancel the measurement.
+
 ## Live Camera Stream Viewer
 
 View `cam1` (wrist) and `cam2` (overhead) side by side. Read-only — does not move the robot.
