@@ -5,6 +5,9 @@ const saveButton = document.querySelector("#save");
 const previewButton = document.querySelector("#preview");
 const captureButton = document.querySelector("#capture");
 const clearButton = document.querySelector("#clear");
+const gripperConfirmation = document.querySelector("#gripper-confirm");
+const gripperButtons = document.querySelectorAll("[data-gripper]");
+const gripperStatus = document.querySelector("#gripper-status");
 const statusBadge = document.querySelector("#camera-status");
 const cameraError = document.querySelector("#camera-error");
 const feedback = document.querySelector("#feedback");
@@ -29,6 +32,7 @@ const cards = [
 let source = "";
 let capturing = false;
 let saving = false;
+let movingGripper = false;
 let preview = null;
 let pair = null;
 const timeFormat = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
@@ -70,7 +74,7 @@ function render() {
       `${card.cameraLabel} · ${timeFormat.format(new Date(shot.captured_at))}` : card.cameraLabel;
   }
 
-  const busy = capturing || saving;
+  const busy = capturing || saving || movingGripper;
   document.querySelector("#capture-progress").textContent = pair ? "2 of 2 captured" : "0 of 2 captured";
   saveButton.disabled = !pair || busy;
   saveButton.textContent = saving ? "Saving pair…" : "Save pair";
@@ -80,6 +84,10 @@ function render() {
   captureButton.textContent = capturing ? "Capturing both views…" : pair ? "Retake both views" : "Capture both views";
   clearButton.hidden = !pair;
   clearButton.disabled = busy;
+  gripperConfirmation.disabled = !source || busy;
+  for (const button of gripperButtons) {
+    button.disabled = !source || busy || !gripperConfirmation.checked;
+  }
 
   for (const field of form.querySelectorAll("input")) field.disabled = saving;
 }
@@ -90,6 +98,31 @@ async function errorMessage(response) {
     return data.error || `Request failed (${response.status}).`;
   } catch {
     return `Request failed (${response.status}).`;
+  }
+}
+
+async function moveGripper(action) {
+  if (!source || !gripperConfirmation.checked || movingGripper || capturing || saving) return;
+  movingGripper = true;
+  gripperStatus.hidden = false;
+  gripperStatus.classList.remove("error-text");
+  gripperStatus.textContent = action === "open" ? "Opening gripper…" : "Closing gripper…";
+  render();
+  try {
+    const response = await fetch("/api/gripper", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, area_confirmed: gripperConfirmation.checked }),
+    });
+    if (!response.ok) throw new Error(await errorMessage(response));
+    const message = action === "open" ? "Open complete." : "Close complete.";
+    gripperStatus.textContent = source === "demo" ? `Demo · ${message}` : message;
+  } catch (error) {
+    gripperStatus.textContent = error.message || "Could not confirm the gripper command.";
+    gripperStatus.classList.add("error-text");
+  } finally {
+    movingGripper = false;
+    render();
   }
 }
 
@@ -211,6 +244,10 @@ async function initialize() {
 
 previewButton.addEventListener("click", togglePreview);
 captureButton.addEventListener("click", capture);
+gripperConfirmation.addEventListener("change", render);
+for (const button of gripperButtons) {
+  button.addEventListener("click", () => moveGripper(button.dataset.gripper));
+}
 form.addEventListener("submit", savePair);
 clearButton.addEventListener("click", () => {
   if (window.confirm("Clear the unsaved pair?")) clearCaptures();

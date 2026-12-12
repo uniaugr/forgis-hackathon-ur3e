@@ -47,6 +47,7 @@ class PairCollector:
         self.output.mkdir(parents=True, exist_ok=True)
         self.save_lock = threading.Lock()
         self.camera_lock = threading.Lock()
+        self.gripper_lock = threading.Lock()
         self.demo_frames = {view: path.read_bytes() for view, path in zip(VIEW_CAMERAS, demo or [])}
         for image in self.demo_frames.values():
             require_jpeg(image)
@@ -57,7 +58,7 @@ class PairCollector:
                 raise ValueError("Set CELL_HOST and CELL_TOKEN or launch with --demo FRONT_JPEG BACK_JPEG.")
             from cell_api import Cell
 
-            self.cell = Cell(host, token, timeout_s=5.0)
+            self.cell = Cell(host, token, timeout_s=5.0, move_timeout_s=15.0)
 
     @property
     def source(self) -> str:
@@ -96,6 +97,26 @@ class PairCollector:
         timestamp = datetime.fromisoformat(views["front"]["captured_at"])
         pair_id = f"{timestamp:%Y%m%d-%H%M%SZ}-{uuid4().hex[:12]}"
         return {"pair_id": pair_id, "views": views}
+
+    def move_gripper(self, action: str) -> dict:
+        if action not in ("open", "close"):
+            raise ValueError("Choose Open or Close.")
+        if not self.gripper_lock.acquire(blocking=False):
+            raise BlockingIOError("A gripper command is already in progress.")
+        try:
+            if self.cell is not None:
+                from cell_api import CellError
+
+                try:
+                    if self.cell.gripper_state().get("busy"):
+                        raise BlockingIOError("The gripper is still moving.")
+                    command = self.cell.gripper_open if action == "open" else self.cell.gripper_close
+                    command()
+                except CellError as exc:
+                    raise RuntimeError("The gripper command failed. Check the gripper before trying again.") from exc
+            return {"action": action}
+        finally:
+            self.gripper_lock.release()
 
     def save(self, body: dict) -> dict:
         if not isinstance(body, dict):
@@ -231,32 +252,42 @@ class CollectorHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if not self.local_request():
             return
-        if self.path != "/api/pairs":
+        if self.path not in ("/api/pairs", "/api/gripper"):
             self.json_response(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
             return
         if self.headers.get_content_type() != "application/json":
-            self.json_response(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Expected a JSON capture."})
+            self.json_response(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Expected a JSON request."})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             length = 0
-        if not 0 < length <= MAX_REQUEST_BYTES:
-            self.json_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Pair payload is empty or too large."})
+        max_bytes = 1024 if self.path == "/api/gripper" else MAX_REQUEST_BYTES
+        if not 0 < length <= max_bytes:
+            self.json_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Request is empty or too large."})
             return
         try:
             body = json.loads(self.rfile.read(length))
-            saved = self.server.collector.save(body)
+            collector = self.server.collector
+            if self.path == "/api/gripper":
+                if not isinstance(body, dict) or body.get("area_confirmed") is not True:
+                    self.json_response(HTTPStatus.FORBIDDEN, {"error": "Confirm the area is clear and someone is at the emergency stop."})
+                    return
+                result = collector.move_gripper(body.get("action"))
+            else:
+                result = collector.save(body)
         except (json.JSONDecodeError, UnicodeDecodeError):
-            self.json_response(HTTPStatus.BAD_REQUEST, {"error": "The capture payload could not be read."})
+            self.json_response(HTTPStatus.BAD_REQUEST, {"error": "The JSON request could not be read."})
         except ValueError as exc:
             self.json_response(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-        except FileExistsError as exc:
+        except (BlockingIOError, FileExistsError) as exc:
             self.json_response(HTTPStatus.CONFLICT, {"error": str(exc)})
+        except RuntimeError as exc:
+            self.json_response(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
         except OSError:
             self.json_response(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Could not save the pair. Check the output folder."})
         else:
-            self.json_response(HTTPStatus.OK, saved)
+            self.json_response(HTTPStatus.OK, result)
 
     def log_message(self, format: str, *args) -> None:
         # The page polls while previewing, so avoid logging each frame.

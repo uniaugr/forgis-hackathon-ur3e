@@ -72,6 +72,10 @@ main { padding-block: clamp(25px, 5vw, 52px) 32px; }
 .capture-info { min-height: 18px; margin: 9px 11px; color: var(--muted); font-size: .75rem; }
 .camera-tip { color: var(--muted); font-size: .8rem; margin-top: 13px; line-height: 1.5; }
 .camera-tip.error-text { color: #862e21; }
+.gripper { display: grid; gap: 8px; margin-top: 16px; padding-top: 13px; border-top: 1px solid var(--border); }
+.gripper-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.gripper-actions button { flex: 1 1 120px; }
+.gripper .camera-tip { margin-top: 0; }
 
 .details { display: grid; gap: 13px; padding: 18px; }
 .details h2 { margin-bottom: 1px; }

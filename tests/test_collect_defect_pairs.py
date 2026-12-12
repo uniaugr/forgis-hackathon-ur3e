@@ -19,6 +19,28 @@ def jpeg(value: int) -> bytes:
 
 
 class PairCollectorTest(unittest.TestCase):
+    def test_gripper_dispatches_only_explicit_actions_while_idle(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            "os.environ", {"CELL_HOST": "127.0.0.1", "CELL_TOKEN": "test"}
+        ), patch("cell_api.Cell") as cell:
+            collector = PairCollector(Path(directory), demo=None)
+            robot = cell.return_value
+            with self.assertRaises(ValueError):
+                collector.move_gripper("toggle")
+            with collector.gripper_lock, self.assertRaises(BlockingIOError):
+                collector.move_gripper("open")
+            robot.gripper_state.return_value = {"busy": True}
+            with self.assertRaises(BlockingIOError):
+                collector.move_gripper("close")
+            robot.gripper_open.assert_not_called()
+            robot.gripper_close.assert_not_called()
+
+            robot.gripper_state.return_value = {"busy": False}
+            self.assertEqual(collector.move_gripper("open"), {"action": "open"})
+            self.assertEqual(collector.move_gripper("close"), {"action": "close"})
+            robot.gripper_open.assert_called_once_with()
+            robot.gripper_close.assert_called_once_with()
+
     def test_camera_reads_overlap_and_save_the_original_views(self):
         head, wrist = jpeg(220), jpeg(30)
         barrier = Barrier(2)

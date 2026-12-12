@@ -38,6 +38,18 @@
         </div>
         <p id="camera-error" class="camera-tip error-text" role="status" hidden></p>
         <p class="camera-tip">Check that the screws, housing and rail feet are sharp and visible across the two views.</p>
+        <section class="gripper" aria-labelledby="gripper-heading">
+          <h3 id="gripper-heading">Gripper</h3>
+          <label class="check">
+            <input type="checkbox" id="gripper-confirm" disabled>
+            The area is clear and someone is at the emergency stop
+          </label>
+          <div class="gripper-actions">
+            <button type="button" class="preview" data-gripper="open" disabled>Open gripper</button>
+            <button type="button" class="preview" data-gripper="close" disabled>Close gripper</button>
+          </div>
+          <p id="gripper-status" class="camera-tip" role="status" hidden></p>
+        </section>
       </section>
 
       <form id="labels" class="details">
