@@ -23,7 +23,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
+import shutil
 import sys
+import time
 from pathlib import Path
 
 from isaaclab.app import add_launcher_args, launch_simulation
@@ -51,6 +54,23 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--cam2-full-sensor", action="store_true", help="Render cam2 at 640x640 full-sensor FOV.")
     parser.add_argument("--pose-check", action="store_true", help="Render live-cell reference pose and exit.")
     parser.add_argument("--save-debug-frames", action="store_true", help="Print frame stats per episode.")
+    parser.add_argument(
+        "--keep-rejected",
+        action="store_true",
+        help="Keep episodes that fail the quality check under <out>/rejected/ instead of deleting them.",
+    )
+    parser.add_argument(
+        "--episodes-per-scene",
+        type=int,
+        default=3,
+        help="Reuse one settled pile for this many episodes (one per colour in turn) before dropping a new pile.",
+    )
+    parser.add_argument(
+        "--max-attempts-factor",
+        type=float,
+        default=6.0,
+        help="Give up after num-episodes x this many scene attempts (scenes without a graspable block or failed QC).",
+    )
     add_launcher_args(parser)
     args = parser.parse_args()
     # Always enable RTX camera rendering (headless and streamed Kit modes).
@@ -76,6 +96,7 @@ from isaaclab_physx.renderers import IsaacRtxRendererCfg  # noqa: E402
 from isaaclab_physx.sim.schemas import PhysxArticulationCfg, PhysxRigidBodyCfg  # noqa: E402
 
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import sim_scene_logic as sl  # noqa: E402
 import ur_kinematics as uk  # noqa: E402
 
 JOINT_NAMES = [
@@ -244,6 +265,10 @@ def _build_block_cfgs(layout: dict, assets_dir: Path) -> tuple[dict[str, RigidOb
                     rigid_props=PhysxRigidBodyCfg(
                         max_depenetration_velocity=0.5,
                         disable_gravity=False,
+                        # Damping stands in for the friction/air drag that stops real thin plates spinning forever
+                        # on an edge contact: without it a pile never comes to rest in simulation.
+                        linear_damping=1.0,
+                        angular_damping=5.0,
                     ),
                 ),
                 init_state=RigidObjectCfg.InitialStateCfg(pos=(0.36, -0.24, 0.04 + idx * 0.005)),
@@ -563,55 +588,54 @@ def _spawn_static_cylinder(
     cfg.func(prim_path, cfg, translation=pos, orientation=rot)
 
 
-def _spawn_bin(prim_prefix: str, spec: dict, with_euro_rim: bool = False) -> None:
-    """Spawn an open-top static bin (floor + 4 walls + optional flanged Euro rim)."""
-    cx, cy, z0 = (float(v) for v in spec["center"])
-    ix, iy, iz = (float(v) for v in spec["inner_size"])
-    wt = float(spec["wall_thickness"])
-    ft = float(spec["floor_thickness"])
-    color = tuple(float(c) for c in spec["color"])
+def _spawn_bin(stage, prim_prefix: str, spec: dict, with_euro_rim: bool = False) -> None:
+    """Spawn an open-top static bin (floor + 4 walls + optional flanged Euro rim) under one Xform.
 
-    parts = [
-        ("floor", (ix + 2 * wt, iy + 2 * wt, ft), (cx, cy, z0 + 0.5 * ft), color, True),
-        ("wall_px", (wt, iy + 2 * wt, iz), (cx + 0.5 * (ix + wt), cy, z0 + 0.5 * iz), color, True),
-        ("wall_nx", (wt, iy + 2 * wt, iz), (cx - 0.5 * (ix + wt), cy, z0 + 0.5 * iz), color, True),
-        ("wall_py", (ix, wt, iz), (cx, cy + 0.5 * (iy + wt), z0 + 0.5 * iz), color, True),
-        ("wall_ny", (ix, wt, iz), (cx, cy - 0.5 * (iy + wt), z0 + 0.5 * iz), color, True),
-    ]
-    for suffix, size, pos, col, collide in parts:
+    The parts are laid out in the bin's own frame (origin at its xy centre); `_set_bin_pose` then moves/turns the whole
+    bin, so each episode can place it slightly differently.
+    """
+    from pxr import Gf, UsdGeom
+
+    root = UsdGeom.Xform.Define(stage, prim_prefix)
+    xf = UsdGeom.Xformable(root.GetPrim())
+    xf.ClearXformOpOrder()
+    xf.AddTranslateOp().Set(Gf.Vec3d(float(spec["center"][0]), float(spec["center"][1]), 0.0))
+    xf.AddRotateZOp().Set(0.0)
+
+    color = tuple(float(c) for c in spec["color"])
+    rim_col = tuple(min(1.0, c + 0.04) for c in color)
+    for name, size, pos in sl.bin_parts(spec, with_euro_rim):
+        is_rim = name.startswith("rim_")
         _spawn_static_cuboid(
-            f"{prim_prefix}/{suffix}",
+            f"{prim_prefix}/{name}",
             size,
             pos,
-            col,
-            roughness=0.28 if with_euro_rim else 0.22,
-            collide=collide,
+            rim_col if is_rim else color,
+            roughness=0.26 if is_rim else (0.28 if with_euro_rim else 0.22),
+            collide=True,
         )
 
     if with_euro_rim:
+        ix, iy, iz = (float(v) for v in spec["inner_size"])
         rw = float(spec.get("rim_width", 0.016))
-        rh = float(spec.get("rim_height", 0.014))
-        rim_col = tuple(min(1.0, c + 0.04) for c in color)
-        ox = ix + 2 * rw
-        oy = iy + 2 * rw
-        rz = z0 + iz - 0.5 * rh
-        rim_parts = [
-            ("rim_px", (rw, oy, rh), (cx + 0.5 * (ix + rw), cy, rz)),
-            ("rim_nx", (rw, oy, rh), (cx - 0.5 * (ix + rw), cy, rz)),
-            ("rim_py", (ix, rw, rh), (cx, cy + 0.5 * (iy + rw), rz)),
-            ("rim_ny", (ix, rw, rh), (cx, cy - 0.5 * (iy + rw), rz)),
-        ]
-        for suffix, size, pos in rim_parts:
-            _spawn_static_cuboid(f"{prim_prefix}/{suffix}", size, pos, rim_col, roughness=0.26, collide=True)
-
+        z0 = float(spec["center"][2])
         # Dark recessed stacking pockets flush along the top lip (matching Euro box)
         slot_z = z0 + iz + 0.0004
         slot_col = (0.045, 0.048, 0.055)
-        _spawn_static_cuboid(f"{prim_prefix}/slot_py", (0.007, 0.018, 0.001), (cx, cy + 0.5 * (iy + rw), slot_z), slot_col, collide=False)
-        _spawn_static_cuboid(f"{prim_prefix}/slot_ny", (0.007, 0.018, 0.001), (cx, cy - 0.5 * (iy + rw), slot_z), slot_col, collide=False)
-        for i, sy in enumerate((cy - 0.09, cy + 0.09)):
-            _spawn_static_cuboid(f"{prim_prefix}/slot_pxwall_{i}", (0.018, 0.007, 0.001), (cx + 0.5 * (ix + rw), sy, slot_z), slot_col, collide=False)
-            _spawn_static_cuboid(f"{prim_prefix}/slot_nxwall_{i}", (0.018, 0.007, 0.001), (cx - 0.5 * (ix + rw), sy, slot_z), slot_col, collide=False)
+        _spawn_static_cuboid(f"{prim_prefix}/slot_py", (0.007, 0.018, 0.001), (0.0, 0.5 * (iy + rw), slot_z), slot_col, collide=False)
+        _spawn_static_cuboid(f"{prim_prefix}/slot_ny", (0.007, 0.018, 0.001), (0.0, -0.5 * (iy + rw), slot_z), slot_col, collide=False)
+        for i, sy in enumerate((-0.09, 0.09)):
+            _spawn_static_cuboid(f"{prim_prefix}/slot_pxwall_{i}", (0.018, 0.007, 0.001), (0.5 * (ix + rw), sy, slot_z), slot_col, collide=False)
+            _spawn_static_cuboid(f"{prim_prefix}/slot_nxwall_{i}", (0.018, 0.007, 0.001), (-0.5 * (ix + rw), sy, slot_z), slot_col, collide=False)
+
+
+def _set_bin_pose(stage, prim_prefix: str, x: float, y: float, yaw: float) -> None:
+    """Move/turn a bin spawned by `_spawn_bin` (static colliders and visuals move together)."""
+    from pxr import Gf, UsdGeom
+
+    ops = UsdGeom.Xformable(stage.GetPrimAtPath(prim_prefix)).GetOrderedXformOps()
+    ops[0].Set(Gf.Vec3d(float(x), float(y), 0.0))
+    ops[1].Set(math.degrees(float(yaw)))
 
 
 def _spawn_cell_environment(stage, layout: dict, textures: dict[str, Path]) -> None:
@@ -643,7 +667,7 @@ def _spawn_cell_environment(stage, layout: dict, textures: dict[str, Path]) -> N
         stage,
         "/World/Bins/SourceCrate/floor_tex",
         (cix - 0.002, ciy - 0.002),
-        (ccx, ccy, cz0 + cft + 0.0003),
+        (0.0, 0.0, cz0 + cft + 0.0003),
         0.0,
         textures["crate_albedo"],
         roughness_path=textures["crate_rough"],
@@ -1163,44 +1187,6 @@ def _extract_rgb(cam) -> np.ndarray:
     return np.ascontiguousarray(arr)
 
 
-def _sample_block_poses(layout: dict, block_meta: list[dict], rng: np.random.Generator) -> np.ndarray:
-    """Scatter 20 CAD blocks inside the source crate floor with 50/50 open/closed face up."""
-    crate = layout["source_crate"]
-    cx, cy, z0 = (float(v) for v in crate["center"])
-    ix, iy, _ = (float(v) for v in crate["inner_size"])
-    ft = float(crate["floor_thickness"])
-
-    margin_x = 0.036
-    margin_y = 0.038
-    poses = np.zeros((len(block_meta), 7), dtype=np.float32)
-    placed_xy: list[tuple[float, float]] = []
-
-    for i, meta in enumerate(block_meta):
-        thick = float(meta["size_m"][2])
-        layer = 0
-        chosen = None
-        for _ in range(45):
-            x = float(rng.uniform(cx - 0.5 * ix + margin_x, cx + 0.5 * ix - margin_x))
-            y = float(rng.uniform(cy - 0.5 * iy + margin_y, cy + 0.5 * iy - margin_y))
-            if all(math.hypot(x - px, y - py) > 0.056 for px, py in placed_xy):
-                chosen = (x, y)
-                break
-        if chosen is None:
-            layer = 1
-            x = float(rng.uniform(cx - 0.5 * ix + margin_x, cx + 0.5 * ix - margin_x))
-            y = float(rng.uniform(cy - 0.5 * iy + margin_y, cy + 0.5 * iy - margin_y))
-            chosen = (x, y)
-        else:
-            placed_xy.append(chosen)
-
-        yaw = float(rng.uniform(-math.pi, math.pi))
-        flipped = bool(rng.integers(0, 2))
-        z = z0 + ft + 0.5 * thick + 0.005 + layer * (thick + 0.008)
-        poses[i, :3] = [chosen[0], chosen[1], z]
-        poses[i, 3:] = _yaw_to_xyzw(yaw, flipped=flipped)
-    return poses
-
-
 def _pose_check_block_poses(layout: dict, block_meta: list[dict]) -> np.ndarray:
     """Deterministic scatter approximating the 6 blocks visible in live cam2_live.jpg (rest parked out of crate)."""
     # Park unused blocks off-table at z=-0.40, and place visible sample blocks at clean spots in crate
@@ -1229,63 +1215,54 @@ def _pose_check_block_poses(layout: dict, block_meta: list[dict]) -> np.ndarray:
     return poses
 
 
+# Tool yaw of the start pose (matches the calibrated home pose: tool +x pointing back along -x/-y).
+YAW_HOME = math.atan2(-0.948, -0.314)
+
+
 def _plan_pick_and_lift(
     q_start: np.ndarray,
     offset: np.ndarray,
     block_pose7: np.ndarray,
     block_meta: dict,
     layout: dict,
-    rng: np.random.Generator,
+    grasp_yaw: float,
+    pinch: str = "width",
 ) -> tuple[list[tuple[np.ndarray, float]], float] | None:
-    """Plan a joint-space pick-and-lift trajectory for `block_pose7`. Returns (steps, max_err) or None."""
+    """Joint-space pick-and-lift for `block_pose7`: start -> above block -> down -> close -> straight up. None if unreachable."""
     bx, by, bz = (float(v) for v in block_pose7[:3])
     max_reach_r = float(layout["blocks"].get("max_reach_r", 0.48))
     r = math.hypot(bx, by)
     if r > max_reach_r or bz < 0.005:
         return None
 
-    R_blk = uk.quat_to_R(*block_pose7[3:7])
-    # Block local X axis is the 60mm long edge; gripper +Y_flange (fingers) opens perpendicular to +X_flange.
-    # Aligning +X_flange along the block's long edge makes fingers pinch across the 46.5mm width!
-    long_yaw = math.atan2(R_blk[1, 0], R_blk[0, 0])
-    yaw_home = math.atan2(-0.948, -0.314)
-    cand_a = long_yaw
-    cand_b = long_yaw + math.pi
-    def _wrap_diff(a: float, b: float) -> float:
-        return abs((a - b + math.pi) % (2 * math.pi) - math.pi)
-    base_yaw = cand_a if _wrap_diff(cand_a, yaw_home) <= _wrap_diff(cand_b, yaw_home) else cand_b
-    grasp_yaw = base_yaw + float(rng.uniform(-0.05, 0.05))
     R_grasp = _tool_down_R(grasp_yaw)
-
-    pre_z = 0.118 if r < 0.44 else 0.095
-    grasp_z = max(bz + 0.002, 0.013)
+    pre_z, grasp_z = sl.grasp_heights(block_pose7, r)
+    lift_z = float(layout.get("lift", {}).get("height_m", 0.19))
     pre_pos = np.array([bx, by, pre_z])
     grasp_pos = np.array([bx, by, grasp_z])
-    lift_pos = np.array([bx, by, pre_z + 0.015])
-    home_lift_pos = np.array(layout["blocks"].get("lift_target", [0.26, -0.22, 0.21]), dtype=np.float64)
+    lift_pos = np.array([bx, by, lift_z])
 
     q_pre, err1, sig1 = _solve_ik(q_start, offset, pre_pos, R_grasp)
     q_grasp, err2, sig2 = _solve_ik(q_pre, offset, grasp_pos, R_grasp)
     q_lift, err3, sig3 = _solve_ik(q_grasp, offset, lift_pos, R_grasp)
-    q_end, err4, sig4 = _solve_ik(q_lift, offset, home_lift_pos, R_grasp)
 
-    max_err = max(err1, err2, err3, err4)
-    min_sig = min(sig1, sig2, sig3, sig4)
+    max_err = max(err1, err2, err3)
+    min_sig = min(sig1, sig2, sig3)
     if max_err > 0.006 or min_sig < 0.015:
         return None
 
-    # Normalized close width calibrated to Damiao open=94.6mm closed=0.7mm
-    block_w = float(block_meta["size_m"][1])
+    # Normalized close width calibrated to the OpenArm gripper: open = 94.6 mm, closed = 0.7 mm
+    block_w = float(block_meta["size_m"][1] if pinch == "width" else block_meta["size_m"][0])
     g_grasp = float(np.clip((0.0946 - (block_w - 0.004)) / (0.0946 - 0.0007), 0.45, 0.85))
 
     traj: list[tuple[np.ndarray, float]] = []
     for _ in range(3):
         traj.append((q_start.copy(), 0.0))
-    traj.extend(_interp_segment(q_start, q_pre, 0.0, 0.0, 18))
-    traj.extend(_interp_segment(q_pre, q_grasp, 0.0, 0.0, 14))
+    traj.extend(_interp_segment(q_start, q_pre, 0.0, 0.0, 24))
+    traj.extend(_interp_segment(q_pre, q_grasp, 0.0, 0.0, 16))
     traj.extend(_interp_segment(q_grasp, q_grasp, 0.0, g_grasp, 10))
-    traj.extend(_interp_segment(q_grasp, q_lift, g_grasp, g_grasp, 16))
-    traj.extend(_interp_segment(q_lift, q_end, g_grasp, g_grasp, 12))
+    traj.extend(_interp_segment(q_grasp, q_lift, g_grasp, g_grasp, 26))
+    traj.extend(_interp_segment(q_lift, q_lift, g_grasp, g_grasp, 4))
     return traj, max_err
 
 
@@ -1441,9 +1418,13 @@ def main() -> int:
 
         scene = instantiate(KittingSceneCfg(num_envs=1, env_spacing=3.0))
 
-        _spawn_bin("/World/Bins/SourceCrate", layout["source_crate"], with_euro_rim=True)
-        _spawn_bin("/World/Bins/KitBin", layout["kit_bin"], with_euro_rim=False)
-        _spawn_bin("/World/Bins/RejectBin", layout["reject_bin"], with_euro_rim=False)
+        bin_prims = {
+            "source_crate": "/World/Bins/SourceCrate",
+            "kit_bin": "/World/Bins/KitBin",
+            "reject_bin": "/World/Bins/RejectBin",
+        }
+        for name, prim in bin_prims.items():
+            _spawn_bin(sim.stage, prim, layout[name], with_euro_rim=(name == "source_crate"))
         _spawn_cell_environment(sim.stage, layout, textures)
         rect_lights = _spawn_overhead_rect_lights(sim.stage, layout)
         clutter = _spawn_clutter_props(sim.stage, layout, textures)
@@ -1514,12 +1495,90 @@ def main() -> int:
 
         generated = 0
         attempts = 0
-        max_attempts = args_cli.num_episodes * 4
+        max_attempts = max(1, int(args_cli.num_episodes * args_cli.max_attempts_factor))
         clean_frac = float(np.clip(args_cli.clean_fraction, 0.0, 1.0))
+
+        gcfg = layout.get("grasp", {})
+        scfg = layout.get("start", {})
+        jcfg = layout.get("jumble", {})
+        qc_cfg = layout.get("qc", {})
+        nominal_boxes = sl.nominal_box_poses(layout)
+        crate_nominal_xy = np.array(nominal_boxes["source_crate"][:2], dtype=np.float64)
+        sizes_m = np.array([m["size_m"] for m in block_meta], dtype=np.float64)
+        rejected_dir = out_root / "rejected"
+        episodes_per_scene = max(1, int(args_cli.episodes_per_scene))
+        scene_cache: dict | None = None
+        report: dict = {
+            "attempts": 0,
+            "accepted": 0,
+            "scenes": 0,
+            "accepted_by_color": {},
+            "scene_resampled": {},
+            "candidate_skipped": {},
+            "qc_failed": {},
+            "target_rule": "nearest_feasible_to_start",
+        }
+
+        t_run0 = time.time()
+
+        def _log(msg: str) -> None:
+            print(f"[{time.time() - t_run0:7.1f}s] {msg}", flush=True)
+
+        def _bump(table: dict, why: str) -> None:
+            key = re.sub(r"[-+]?\d+(\.\d+)?", "#", why)
+            table[key] = table.get(key, 0) + 1
+
+        def _update_assets() -> None:
+            # scene.update() also pulls both RTX camera buffers; on steps that are not rendered that is wasted time.
+            robot.update(sim_dt)
+            blocks.update(sim_dt)
+
+        def _write_blocks(poses_env: np.ndarray) -> None:
+            w = poses_env.astype(np.float32).copy()
+            w[:, :3] += env_origin[None, :].astype(np.float32)
+            blocks.write_body_pose_to_sim_index(body_poses=torch.tensor(w, dtype=torch.float32, device=sim.device).unsqueeze(0))
+            blocks.write_body_velocity_to_sim_index(body_velocities=zero_vel_blocks)
+
+        def _read_blocks() -> np.ndarray:
+            p = blocks.data.body_link_pose_w.torch[0].cpu().numpy().astype(np.float64).copy()
+            p[:, :3] -= env_origin[None, :]
+            return p
+
+        def _settle_pile(q_hold_t) -> tuple[int, bool]:
+            """Step physics until the pile has stopped moving (or the step budget runs out).
+
+            "Stopped" = between two snapshots 20 steps apart no block moved more than 1 mm or turned more than 1.5 deg.
+            (Raw velocity is no good here: stacked thin plates keep a tiny rocking limit cycle that never reaches zero.)
+            """
+            max_steps = int(jcfg.get("settle_max_steps", 480))
+            pos_tol = float(jcfg.get("settle_pos_tol_m", 0.001))
+            ang_tol = math.radians(float(jcfg.get("settle_ang_tol_deg", 1.5)))
+            every = 20
+            prev = None
+            still = 0
+            for step_i in range(max_steps):
+                robot.actuators.target_command.set_position_index(value=q_hold_t)
+                scene.write_data_to_sim()
+                sim.step(render=False)
+                _update_assets()
+                if (step_i + 1) % every:
+                    continue
+                cur = _read_blocks()
+                if prev is not None:
+                    dp = float(np.max(np.linalg.norm(cur[:, :3] - prev[:, :3], axis=1)))
+                    dots = np.abs(np.sum(cur[:, 3:7] * prev[:, 3:7], axis=1)).clip(0.0, 1.0)
+                    da = float(np.max(2.0 * np.arccos(dots)))
+                    still = still + 1 if (dp < pos_tol and da < ang_tol) else 0
+                    if args_cli.save_debug_frames:
+                        _log(f"   settle step {step_i + 1}: moved {dp * 1000:.2f} mm, turned {math.degrees(da):.2f} deg per {every} steps")
+                    if still >= 2:
+                        return step_i + 1, True
+                prev = cur
+            return max_steps, False
 
         while generated < args_cli.num_episodes and attempts < max_attempts:
             attempts += 1
-            target_color = args_cli.colors[generated % len(args_cli.colors)]
+            report["attempts"] = attempts
             is_clean = (clean_frac >= 1.0) or (
                 clean_frac > 0.0
                 and math.floor(generated * clean_frac + 1e-9) > math.floor((generated - 1) * clean_frac + 1e-9)
@@ -1552,52 +1611,125 @@ def main() -> int:
                 convention="ros",
             )
 
-            # Reset robot to jittered home pose and open gripper
-            q_init = np.clip(q_home + rng.uniform(-0.05, 0.05, size=6), J_MIN_RAD, J_MAX_RAD)
+            # Start pose: tool above the middle of the source crate (nominal position), pointing down, open gripper
+            start_pos = np.array(
+                [
+                    crate_nominal_xy[0] + rng.uniform(-1, 1) * float(scfg.get("xy_jitter_m", 0.01)),
+                    crate_nominal_xy[1] + rng.uniform(-1, 1) * float(scfg.get("xy_jitter_m", 0.01)),
+                    float(scfg.get("z_m", 0.19)) + rng.uniform(-1, 1) * float(scfg.get("z_jitter_m", 0.01)),
+                ]
+            )
+            start_yaw = YAW_HOME + float(rng.uniform(-1, 1)) * float(scfg.get("yaw_jitter_rad", 0.05))
+            q_init, start_err, _ = _solve_ik(q_home, offset, start_pos, _tool_down_R(start_yaw))
+            if start_err > 0.003:
+                _bump(report["scene_resampled"], "start pose unreachable")
+                continue
             q_init_t = torch.tensor(q_init, dtype=torch.float32, device=sim.device).unsqueeze(0)
             robot.write_joint_position_to_sim_index(position=q_init_t)
             robot.write_joint_velocity_to_sim_index(velocity=zero_vel_robot)
             robot.actuators.target_command.set_position_index(value=q_init_t)
-
-            # Drop 20 CAD blocks into the source crate and settle physics
-            init_poses = _sample_block_poses(layout, block_meta, rng)
-            init_poses[:, :3] += env_origin[None, :]
-            blocks.write_body_pose_to_sim_index(
-                body_poses=torch.tensor(init_poses, dtype=torch.float32, device=sim.device).unsqueeze(0)
-            )
-            blocks.write_body_velocity_to_sim_index(body_velocities=zero_vel_blocks)
             _set_gripper_visual(left_op, right_op, 0.0)
-            scene.write_data_to_sim()
 
-            for step_i in range(36):
-                robot.actuators.target_command.set_position_index(value=q_init_t)
+            if scene_cache is None or not scene_cache["remaining"]:
+                scene_cache = None
+                # (1) Slightly different position + orientation of the three boxes for every new scene
+                box_poses = sl.sample_box_poses(layout, rng)
+                for name, prim in bin_prims.items():
+                    _set_bin_pose(sim.stage, prim, *box_poses[name])
+                crate_pose = box_poses["source_crate"]
+
+                # (2) Real jumble: release the blocks above the crate and let physics settle them into a pile
+                settled = None
+                settle_steps = 0
+                why_bad = "pile never valid"
+                for _redrop in range(int(jcfg.get("max_redrops", 3)) + 1):
+                    _write_blocks(sl.sample_drop_poses(layout, crate_pose, block_meta, rng))
+                    scene.write_data_to_sim()
+                    t0 = time.time()
+                    settle_steps, calm = _settle_pile(q_init_t)
+                    _log(f"attempt {attempts}: pile settled in {settle_steps} steps ({time.time() - t0:.1f}s, calm={calm})")
+                    cand_pose = _read_blocks()
+                    ok_pile, why_bad = sl.pile_is_valid(layout, crate_pose, cand_pose, block_meta)
+                    if ok_pile and calm:
+                        settled = cand_pose
+                        break
+                    if ok_pile and not calm:
+                        why_bad = "pile never came to rest"
+                if settled is None:
+                    _bump(report["scene_resampled"], why_bad)
+                    print(f"[WARN] attempt {attempts}: {why_bad}; re-sampling scene.")
+                    continue
+
+                # (3)+(4) Which grasps could the real gripper actually do in this pile? One list per colour, in rule
+                #         order (nearest block to the start point first); a colour with none is simply not asked for.
+                static_obs = sl.bin_obstacles(layout["source_crate"], crate_pose, with_rim=True)
+                options_by_color: dict[str, list[dict]] = {}
+                for color in args_cli.colors:
+                    cands = [i for i, m in enumerate(block_meta) if m["color"] == color]
+                    opts, skipped = sl.enumerate_grasps(cands, settled, sizes_m, static_obs, start_pos[:2], YAW_HOME, gcfg)
+                    for k, v in skipped.items():
+                        report["candidate_skipped"][k] = report["candidate_skipped"].get(k, 0) + v
+                    if opts:
+                        options_by_color[color] = opts
+                report["scenes"] += 1
+                _log(f"attempt {attempts}: graspable options per colour: { {c: len(o) for c, o in options_by_color.items()} }")
+                if not options_by_color:
+                    _bump(report["scene_resampled"], "no graspable block of any colour")
+                    if args_cli.save_debug_frames:
+                        np.savez(out_root / f"debug_pile_att{attempts:02d}.npz", settled=settled, crate_pose=np.array(crate_pose),
+                                 colors=np.array([m["color"] for m in block_meta]))
+                    continue
+                scene_cache = {
+                    "box_poses": box_poses,
+                    "crate_pose": crate_pose,
+                    "settled": settled,
+                    "settle_steps": settle_steps,
+                    "options": options_by_color,
+                    "remaining": sorted(options_by_color, key=lambda c: report["accepted_by_color"].get(c, 0))[:episodes_per_scene],
+                    "uses": 0,
+                }
+            else:
+                # Same pile again (for the next colour): put every block back exactly where it came to rest.
+                box_poses, crate_pose = scene_cache["box_poses"], scene_cache["crate_pose"]
+                settled, settle_steps = scene_cache["settled"], scene_cache["settle_steps"]
+                _write_blocks(settled)
                 scene.write_data_to_sim()
-                sim.step(render=(step_i == 35))
-                scene.update(sim_dt)
+                for _ in range(6):
+                    robot.actuators.target_command.set_position_index(value=q_init_t)
+                    scene.write_data_to_sim()
+                    sim.step(render=False)
+                    _update_assets()
 
-            # Pick a reachable settled block of the target color (prefer top-most / unobstructed)
-            settled = blocks.data.body_link_pose_w.torch[0].cpu().numpy().copy()
-            settled[:, :3] -= env_origin[None, :]
-            candidates = [i for i, m in enumerate(block_meta) if m["color"] == target_color]
-            candidates.sort(key=lambda idx: float(settled[idx, 2]), reverse=True)
-            top_k = candidates[: min(4, len(candidates))]
-            rng.shuffle(top_k)
-            candidates = top_k + candidates[len(top_k) :]
+            # Colour for this episode: of the colours this pile allows, the one with the fewest episodes so far.
+            target_color = min(
+                scene_cache["remaining"], key=lambda c: (report["accepted_by_color"].get(c, 0), args_cli.colors.index(c))
+            )
+            scene_cache["remaining"].remove(target_color)
 
             plan_result = None
             target_idx = -1
-            for cand in candidates:
-                res = _plan_pick_and_lift(q_init, offset, settled[cand], block_meta[cand], layout, rng)
-                if res is not None:
-                    plan_result = res
-                    target_idx = cand
-                    break
+            pinch_used = "width"
+            shift_used = 0.0
+            n_checked = 0
+            for opt in scene_cache["options"][target_color]:
+                n_checked += 1
+                pose_adj = settled[opt["block"]].copy()
+                pose_adj[:2] = opt["xy"]
+                gyaw = opt["yaw"] + float(rng.uniform(-1, 1)) * float(gcfg.get("yaw_jitter_rad", 0.03))
+                res = _plan_pick_and_lift(q_init, offset, pose_adj, block_meta[opt["block"]], layout, gyaw, opt["pinch"])
+                if res is None:
+                    _bump(report["candidate_skipped"], f"[{opt['pinch']}] no IK solution / out of reach")
+                    continue
+                plan_result, target_idx, pinch_used, shift_used = res, opt["block"], opt["pinch"], opt["shift_m"]
+                break
 
             if plan_result is None:
-                print(f"[WARN] No reachable {target_color} block on attempt {attempts}; re-sampling scene.")
+                _bump(report["scene_resampled"], f"no reachable {target_color} grasp")
                 continue
 
             traj, ik_err = plan_result
+            _log(f"attempt {attempts}: target {block_meta[target_idx]['name']} after {n_checked} candidate(s), {len(traj)} frames")
+            t_ep0 = time.time()
             ep_dir = out_root / f"ep_{generated:04d}"
             ov_dir = ep_dir / "cam_overhead"
             wr_dir = ep_dir / "cam_wrist"
@@ -1607,7 +1739,12 @@ def main() -> int:
             states_j: list[np.ndarray] = []
             states_g: list[float] = []
             rel_T_blk: np.ndarray | None = None
+            offset_in_hand: np.ndarray | None = None
+            track_err = 0.0
             grip_engage = max(0.35, max(g for _, g in traj) * 0.85)
+            hand_tol = np.asarray(qc_cfg.get("max_block_offset_in_hand_m", [0.012, 0.012, 0.015]), dtype=np.float64)
+            engage_failed = False
+            z_block_start = float(settled[target_idx, 2])
 
             for frame_idx, (q_cmd, g_cmd) in enumerate(traj):
                 q_cmd_t = torch.tensor(q_cmd, dtype=torch.float32, device=sim.device).unsqueeze(0)
@@ -1621,6 +1758,11 @@ def main() -> int:
                         if rel_T_blk is None:
                             blk_now = blocks.data.body_link_pose_w.torch[0, target_idx].cpu().numpy()
                             rel_T_blk = np.linalg.inv(T_tcp_w) @ _pose7_to_T(blk_now)
+                            offset_in_hand = rel_T_blk[:3, 3].copy()
+                            # (3) The block is only held if it really is between the closing fingers.
+                            if np.any(np.abs(offset_in_hand) > hand_tol):
+                                engage_failed = True
+                                break
                         new_blk_pose7 = _T_to_pose7(T_tcp_w @ rel_T_blk)
                         blocks.write_body_pose_to_sim_index(
                             body_poses=torch.tensor(new_blk_pose7, dtype=torch.float32, device=sim.device).view(1, 1, 7),
@@ -1633,10 +1775,16 @@ def main() -> int:
                         _set_gripper_visual(left_op, right_op, g_cmd)
                     scene.write_data_to_sim()
                     sim.step(render=is_render)
-                    scene.update(sim_dt)
+                    if is_render:
+                        scene.update(sim_dt)
+                    else:
+                        _update_assets()
+                if engage_failed:
+                    break
 
                 # Sample state + dual RGB cameras at 15 Hz
                 q_meas = robot.data.joint_pos.torch[0].detach().cpu().numpy().astype(np.float32)
+                track_err = max(track_err, float(np.max(np.abs(q_meas - q_cmd))))
                 states_j.append(q_meas)
                 states_g.append(float(g_cmd))
 
@@ -1650,34 +1798,83 @@ def main() -> int:
                         f"  ep_{generated:04d} f{frame_idx:03d}: ov_mean={rgb_ov.mean():.1f} wr_mean={rgb_wr.mean():.1f}"
                     )
 
-            joints_arr = np.stack(states_j, axis=0).astype(np.float32)
+            _log(f"attempt {attempts}: {len(states_j)} frames recorded in {time.time() - t_ep0:.1f}s")
+            # (5) Automatic quality check on what physics actually did
+            final = _read_blocks()
+            others = [i for i in range(len(block_meta)) if i != target_idx]
+            bystander = float(np.max(np.linalg.norm(final[others, :3] - settled[others, :3], axis=1)))
+            joints_arr = np.stack(states_j, axis=0).astype(np.float32) if states_j else np.zeros((0, 6), np.float32)
             grip_arr = np.asarray(states_g, dtype=np.float32)
-            timestamps = (np.arange(len(traj), dtype=np.float32) / float(fps)).astype(np.float32)
+            qc = sl.episode_qc(
+                qc_cfg,
+                target_color=target_color,
+                lifted_color=block_meta[target_idx]["color"],
+                lift_dz=float(final[target_idx, 2]) - z_block_start,
+                block_end_z=float(final[target_idx, 2]),
+                bystander_max_move=bystander,
+                joint_track_err=track_err,
+                block_in_hand_offset=offset_in_hand,
+                n_frames=len(states_j),
+                finite=bool(np.isfinite(joints_arr).all() and np.isfinite(grip_arr).all() and np.isfinite(final).all()),
+            )
+            if engage_failed:
+                qc["ok"] = False
+                qc["failures"].append("fingers did not close around the block")
+
             task_str = f"pick a {target_color} terminal block and lift it"
+            timestamps = (np.arange(len(states_j), dtype=np.float32) / float(fps)).astype(np.float32)
+            meta_dict = {
+                "task": task_str,
+                "fps": fps,
+                "source": "isaac_sim",
+                "target_color": target_color,
+                "target_block": block_meta[target_idx]["name"],
+                "target_variant": block_meta[target_idx]["variant"],
+                "target_defect": block_meta[target_idx]["defect"],
+                "target_rule": "nearest_feasible_to_start",
+                "grasp_pinch": pinch_used,
+                "grasp_shift_m": round(shift_used, 4),
+                "candidates_checked": n_checked,
+                "scene_reuse_index": scene_cache["uses"],
+                "visual_dr": "clean" if is_clean else "randomized",
+                "ik_max_err_m": round(ik_err, 5),
+                "box_poses": {k: [round(v[0], 4), round(v[1], 4), round(math.degrees(v[2]), 2)] for k, v in box_poses.items()},
+                "pile_settle_steps": settle_steps,
+                "qc": qc,
+            }
+
+            scene_cache["uses"] += 1
+            if not qc["ok"]:
+                scene_cache = None
+                for why in qc["failures"]:
+                    _bump(report["qc_failed"], why)
+                print(f"[REJECT] attempt {attempts}: {'; '.join(qc['failures'])}")
+                if args_cli.keep_rejected:
+                    rej = rejected_dir / f"att_{attempts:05d}"
+                    rej.parent.mkdir(parents=True, exist_ok=True)
+                    if rej.exists():
+                        shutil.rmtree(rej)
+                    shutil.move(str(ep_dir), str(rej))
+                    (rej / "meta.json").write_text(json.dumps(meta_dict, indent=2) + "\n")
+                else:
+                    shutil.rmtree(ep_dir, ignore_errors=True)
+                continue
 
             np.savez(ep_dir / "steps.npz", joints=joints_arr, gripper=grip_arr, timestamps=timestamps)
-            (ep_dir / "meta.json").write_text(
-                json.dumps(
-                    {
-                        "task": task_str,
-                        "fps": fps,
-                        "source": "isaac_sim",
-                        "target_color": target_color,
-                        "target_block": block_meta[target_idx]["name"],
-                        "target_variant": block_meta[target_idx]["variant"],
-                        "target_defect": block_meta[target_idx]["defect"],
-                        "visual_dr": "clean" if is_clean else "randomized",
-                        "ik_max_err_m": round(ik_err, 5),
-                    },
-                    indent=2,
-                )
-                + "\n"
-            )
+            (ep_dir / "meta.json").write_text(json.dumps(meta_dict, indent=2) + "\n")
             print(
-                f"[OK] ep_{generated:04d}: {len(traj)} frames @ {fps} Hz | {task_str!r} "
-                f"(variant={block_meta[target_idx]['variant']}, visual_dr={'clean' if is_clean else 'randomized'}, ik_err={ik_err * 1000:.2f} mm)"
+                f"[OK] ep_{generated:04d}: {len(states_j)} frames @ {fps} Hz | {task_str!r} "
+                f"(variant={block_meta[target_idx]['variant']}, visual_dr={'clean' if is_clean else 'randomized'}, "
+                f"lift={qc['metrics']['lift_dz_m'] * 1000:.0f} mm, bystander={bystander * 1000:.1f} mm, "
+                f"ik_err={ik_err * 1000:.2f} mm)"
             )
             generated += 1
+            report["accepted"] = generated
+            report["accepted_by_color"][target_color] = report["accepted_by_color"].get(target_color, 0) + 1
+
+        out_root.mkdir(parents=True, exist_ok=True)
+        (out_root / "generation_report.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(f"[REPORT] {json.dumps(report)}")
 
     if generated < args_cli.num_episodes:
         print(f"[ERROR] Only generated {generated}/{args_cli.num_episodes} episodes.", file=sys.stderr)

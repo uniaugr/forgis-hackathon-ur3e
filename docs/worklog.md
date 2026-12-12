@@ -2,6 +2,35 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
+## 2026-12-12: Sim data generator made ready for GR00T (box poses, real jumble, grasp check, QC) + training smoke test (Joseph)
+Milestone: start above the middle of the grey crate, grip the piece of the asked colour from 20 jumbled pieces
+(10 blue / 8 black / 2 beige), lift it. All six gaps from the readiness review are addressed.
+- **Box poses vary every scene**: crate / kit bin / reject bin jittered (`randomization` in `config/sim_layout.json`: +-10 mm,
+  +-6..8 deg), rejected if two bins come closer than 4 mm. Bins are now one Xform each (`_spawn_bin` / `_set_bin_pose`).
+- **Real jumble**: blocks are released on a jittered 4x6 grid, 25 % on an upper layer (beige is 3x as likely to land there, or
+  it is almost never graspable), and PhysX settles them. Settled = nothing moved >1 mm / 1.5 deg over 20 steps (raw velocity never
+  reaches zero for stacked thin plates; the blocks also got linear/angular damping).
+- **Grasp check with the real gripper**: `scripts/sim_scene_logic.py` models the OpenArm hand, motor and a 7-slice finger (measured
+  from the CAD) as oriented boxes and checks the descent and the closing sweep against every other block and the crate walls.
+  Both pinch directions (across width / across length) and +-15 mm shifts along the pinched edge are tried. The grasp is
+  still a rigid attach once closed (no finger-block friction): geometrically valid, not contact physics.
+- **One target rule**: nearest feasible block of the asked colour to the start point (`target_rule` in meta.json). The colour of
+  an episode comes from what the pile allows, fewest episodes so far first.
+- **Quality check on every episode** (`qc` in `config/sim_layout.json`): right colour, lifted >= 100 mm, ends >= 140 mm high,
+  block between the fingers, other blocks moved <= 20 mm, arm tracked its command, finite data. Failures are deleted
+  (`--keep-rejected` keeps them in `rejected/`). `generation_report.json` tallies why scenes/candidates were dropped.
+- **Numbers (Brev L40S)**: 30 / 30 episodes accepted, 0 QC failures (blue 16, black 10, beige 4), about 30 s per episode
+  (about 15 min for 30). A new pile is accepted in about 1 of 3 attempts; physics runs at about 45 steps/s and recording at about 5 frames/s,
+  which is fast enough for a few hundred episodes in a couple of hours.
+- **GR00T N1.7 smoke test works** on `datasets/sim_pilot_k` (30 episodes, 2460 frames, validated): 100 steps in 81 s, checkpoint written.
+  Things that had to be fixed: LFS wheel (`git lfs pull`), `nvcc` for DeepSpeed (`cuda-nvcc-12-8`), `/dev/shm` of 64 MB (0 dataloader
+  workers), Triton cache dir, running inside GR00T's own uv env (`scripts/train_gr00t_n17.sh`). The HF token for the gated
+  `nvidia/Cosmos-Reason2-2B` lives only in `~/.cache/huggingface/token` on the Brev box.
+- **Not done / open**: the full fine-tune (diffusion head trained) runs out of GPU memory while two idle Isaac Lab "Ant" demos
+  hold ~9 GB: the smoke test froze the diffusion head. Loss stayed flat (about 1.22) after 100 steps, as expected: it says nothing yet about
+  whether the policy learns the colour. Next: ~300 episodes, full fine-tune, `open_loop_eval.py`.
+- Unit tests: `tests/test_sim_scene_logic.py` (14, no simulator needed).
+
 ## 2026-12-12: Sim-to-real visual alignment (distortion, HDRI glare, textures, clutter) (Joseph)
 - Upgraded `scripts/convert_cad_blocks.py` housings to lower-roughness polyamide with clearcoat (`0.25`) and sharper metallic shaders on clamps/screws/busbars.
 - Added radial barrel distortion (`cv2.remap`, `barrel_k1=0.26 ± 0.05` at `7.9 mm` wide FoV) on `cam_wrist` in `config/sim_layout.json` and `scripts/sim_ur3_kitting.py` to match real `cam1` optics.

@@ -205,5 +205,70 @@
     "closed_width_m": 0.0007,
     "adapter_radius_m": 0.032,
     "_note": "OpenArm parallel-link gripper (Enactic, Apache-2.0). Parts made by scripts/convert_openarm_gripper.py. The adapter plate between the UR3 flange and the motor is derived: tool_offset_m - 0.1511 m (motor top to fingertips)."
+  },
+  "randomization": {
+    "_note": "Per-episode pose jitter of the three bins around their calibrated pose; a draw is rejected if two bins would come closer than box_min_gap_m.",
+    "box_pos_jitter_m": {
+      "source_crate": 0.01,
+      "kit_bin": 0.01,
+      "reject_bin": 0.01
+    },
+    "box_yaw_jitter_deg": {
+      "source_crate": 6.0,
+      "kit_bin": 8.0,
+      "reject_bin": 8.0
+    },
+    "box_min_gap_m": 0.004
+  },
+  "jumble": {
+    "_note": "Blocks are released on a jittered grid above the crate floor and physics settles them into a pile.",
+    "grid": [
+      4,
+      6
+    ],
+    "layers": 2,
+    "layer_pitch_m": 0.04,
+    "tilt_deg_sigma": 10.0,
+    "wall_margin_m": 0.03,
+    "settle_max_steps": 480,
+    "settle_lin_vel_mps": 0.02,
+    "settle_ang_vel_radps": 0.6,
+    "settle_hold_steps": 12,
+    "max_redrops": 3,
+    "upper_layer_fraction": 0.25,
+    "upper_bias_colors": [
+      "beige"
+    ]
+  },
+  "grasp": {
+    "_note": "Gripper-vs-pile collision check (OpenArm CAD boxes). Target rule: nearest feasible block of the asked colour to the start point.",
+    "finger_margin_m": 0.0015,
+    "max_tilt_deg": 12.0,
+    "max_yaw_misalign_deg": 6.0,
+    "yaw_jitter_rad": 0.03,
+    "shift_m": 0.015
+  },
+  "start": {
+    "_note": "Episodes start with the tool above the middle of the source crate (nominal position), pointing down.",
+    "z_m": 0.19,
+    "xy_jitter_m": 0.01,
+    "z_jitter_m": 0.01,
+    "yaw_jitter_rad": 0.05
+  },
+  "lift": {
+    "height_m": 0.19
+  },
+  "qc": {
+    "_note": "Episodes that fail any of these are discarded (kept under rejected/ with --keep-rejected).",
+    "min_lift_m": 0.1,
+    "min_block_end_z_m": 0.14,
+    "max_bystander_move_m": 0.02,
+    "max_joint_track_err_rad": 0.08,
+    "max_block_offset_in_hand_m": [
+      0.02,
+      0.012,
+      0.015
+    ],
+    "min_frames": 40
   }
 }

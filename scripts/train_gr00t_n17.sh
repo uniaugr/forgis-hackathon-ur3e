@@ -11,6 +11,9 @@
 # Optional env overrides:
 #   BASE_MODEL=nvidia/GR00T-N1.7-3B  BATCH_SIZE=32  MAX_STEPS=10000
 #   GROOT_ACTION_HORIZON=16          NUM_GPUS=1     ISAAC_GROOT_DIR=~/Isaac-GR00T
+#   SAVE_STEPS=1000  DATALOADER_WORKERS=4  GROOT_EXTRA_ARGS='--no-tune-diffusion-model'  (extra launch_finetune flags)
+# The Hugging Face token (for the gated nvidia/Cosmos-Reason2-2B backbone) is read from ~/.cache/huggingface/token
+# or $HF_TOKEN; it is never stored in this repo.
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
@@ -21,12 +24,16 @@ fi
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DATASET_DIR="$(cd "$1" && pwd)"
 OUTPUT_DIR="${2:-${REPO_ROOT}/checkpoints/ur3_groot_n17}"
+mkdir -p "${OUTPUT_DIR}"
+OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"  # absolute: the script changes directory below
 
 ISAAC_GROOT_DIR="${ISAAC_GROOT_DIR:-$HOME/Isaac-GR00T}"
 BASE_MODEL="${BASE_MODEL:-nvidia/GR00T-N1.7-3B}"
 BATCH_SIZE="${BATCH_SIZE:-32}"
 MAX_STEPS="${MAX_STEPS:-10000}"
 NUM_GPUS="${NUM_GPUS:-1}"
+SAVE_STEPS="${SAVE_STEPS:-1000}"
+DATALOADER_WORKERS="${DATALOADER_WORKERS:-4}"
 MODALITY_CONFIG="${REPO_ROOT}/config/gr00t_ur3_modality.py"
 
 echo "==> Validating LeRobot v2.1 + GR00T dataset: ${DATASET_DIR}"
@@ -48,7 +55,16 @@ echo "    dataset:  ${DATASET_DIR}"
 echo "    modality: ${MODALITY_CONFIG}"
 echo "    output:   ${OUTPUT_DIR}"
 
-python3 "${FINETUNE_SCRIPT}" \
+# Run inside Isaac-GR00T's own uv environment (it pins torch/flash-attn); UV_PROJECT_ENVIRONMENT would point uv at a
+# different project's venv (the Isaac Lab one on the Brev box), so it is unset here.
+# DeepSpeed/Triton write an autotune cache at import time; a read-only $HOME (Brev container) would crash it.
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/tmp/triton_cache}"
+mkdir -p "${TRITON_CACHE_DIR}"
+# DeepSpeed (imported by transformers/accelerate) wants nvcc at import time. On a machine without a CUDA toolkit:
+#   apt-get install -y cuda-nvcc-12-8   (after adding NVIDIA's apt repo, see Isaac-GR00T's install_deps.sh)
+if [[ -z "${CUDA_HOME:-}" && -d /usr/local/cuda ]]; then export CUDA_HOME=/usr/local/cuda; fi
+cd "${ISAAC_GROOT_DIR}"
+env -u UV_PROJECT_ENVIRONMENT -u VIRTUAL_ENV uv run python gr00t/experiment/launch_finetune.py \
   --base-model-path "${BASE_MODEL}" \
   --dataset-path "${DATASET_DIR}" \
   --embodiment-tag NEW_EMBODIMENT \
@@ -56,4 +72,8 @@ python3 "${FINETUNE_SCRIPT}" \
   --output-dir "${OUTPUT_DIR}" \
   --num-gpus "${NUM_GPUS}" \
   --global-batch-size "${BATCH_SIZE}" \
-  --max-steps "${MAX_STEPS}"
+  --max-steps "${MAX_STEPS}" \
+  --save-steps "${SAVE_STEPS}" \
+  --dataloader-num-workers "${DATALOADER_WORKERS}" \
+  --color-jitter-params brightness 0.3 contrast 0.4 saturation 0.5 hue 0.08 \
+  ${GROOT_EXTRA_ARGS:-}
