@@ -1,7 +1,7 @@
-"""Named, taught joint positions for a six-axis UR3 cell."""
+"""Named, taught poses for a six-axis UR3 cell."""
 
 from collections.abc import Mapping, Sequence
-from math import isfinite
+from math import cos, dist, hypot, isfinite, radians
 
 from cell_api import Cell
 
@@ -14,6 +14,31 @@ HOME_JOINTS = (
     1.577185034751892,
     -0.07400256792177373,
 )
+
+GRASP_HOME_POSE = (
+    0.33629594110838296,
+    -0.24467357155511107,
+    0.14292717063398527,
+    -0.9999647309123819,
+    0.003289998373208821,
+    -0.006248370527079646,
+    0.004546505008043522,
+)
+
+
+def at_grasp_home(pose: Sequence[float]) -> bool:
+    """Check the TCP against Grasp Home within 2 mm and 1 degree."""
+    if len(pose) != 7 or not all(isfinite(value) for value in pose):
+        return False
+    orientation = pose[3:]
+    target_orientation = GRASP_HOME_POSE[3:]
+    magnitude = hypot(*orientation) * hypot(*target_orientation)
+    dot = abs(sum(actual * target for actual, target in zip(orientation, target_orientation)))
+    return (
+        dist(pose[:3], GRASP_HOME_POSE[:3]) <= 0.002
+        and magnitude > 0
+        and dot >= magnitude * cos(radians(1) / 2)
+    )
 
 
 class MotionPrimitives:
@@ -38,6 +63,10 @@ class MotionPrimitives:
     def home(self, *, speed: float = 0.0, acceleration: float = 0.0) -> str:
         """Move to the taught home pose."""
         return self.move_to("home", speed=speed, acceleration=acceleration)
+
+    def grasp_home(self, *, speed: float = 0.05) -> str:
+        """Move the tool in a straight line to the taught Grasp Home TCP pose."""
+        return self._cell.move_l(GRASP_HOME_POSE, speed=speed)
 
     def move_to(self, name: str, *, speed: float = 0.0, acceleration: float = 0.0) -> str:
         """Move to a named pose, using the cell's defaults for zero speed or acceleration."""

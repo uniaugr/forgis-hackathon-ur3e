@@ -231,3 +231,7 @@ CLAUDE.local.md
 captures/
 *.jpg
 
+# Forgis Cloud Storage service-account key
+team_key.json
+gcloud_key.json
+

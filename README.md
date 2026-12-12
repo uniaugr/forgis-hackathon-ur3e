@@ -37,3 +37,34 @@ uv run python scripts/camera_view.py --height 360            # smaller window fo
 | **`s`** | Save full-resolution snapshot(s) to `captures/` |
 | **`r`** | Reset peak sharpness counter |
 | **`q`** or **`Esc`** | Quit |
+
+## Episode recording
+
+Run these commands from the repo root. The recording scripts use `CELL_TOKEN`
+from your environment or read `key.txt` from the parent workspace.
+
+For grasp demonstrations, plug the controller into the cell computer and leave
+jogging off before starting the script. Check the straight-line path to Grasp
+Home and have someone at the emergency stop.
+
+```bash
+uv run python scripts/record_episode.py jog
+```
+
+At the prompt, enter `1` for `blue`, `2` for `black`, or `3` for `brow`.
+The script verifies Grasp Home before recording. Wait for the message that
+jogging is enabled, then drive with the controller. Press **Enter** on the
+laptop to stop jogging, check that the return path is clear, and enter
+`0` for failure or `1` for success. The cell saves the labeled episode and queues it for
+upload before the arm returns to Grasp Home. Reset the part and gripper for
+the next demonstration.
+
+For a recorder-only check that sends no jogging or motion commands:
+
+```bash
+uv run python scripts/check_recording.py
+```
+
+Press **Enter** to save the stationary test episode. Check upload progress
+with `uv run python scripts/record_episode.py status`. To get completed
+upload URLs, use `uv run python scripts/record_episode.py urls`.

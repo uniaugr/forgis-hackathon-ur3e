@@ -1,7 +1,7 @@
 """Reusable recording lifecycle for cell teleoperation sessions."""
 
 import argparse
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import sys
 
@@ -24,7 +24,7 @@ class EpisodeRecorder:
         return self._cell.record_status()
 
     @contextmanager
-    def recording(self, task: str) -> Iterator[str]:
+    def recording(self, task: str, *, select_outcome: Callable[[], str] | None = None) -> Iterator[str]:
         """Record while a teleoperator runs, then keep the episode for upload."""
         try:
             episode_id = self.start(task)
@@ -34,17 +34,22 @@ class EpisodeRecorder:
             print("Recording start could not be confirmed. Check recorder status.", file=sys.stderr)
             raise
 
+        outcome = None
         completed = False
         try:
             print(f"Recording episode {episode_id}.")
             yield episode_id
+            if select_outcome is not None:
+                outcome = select_outcome()
             completed = True
         finally:
             try:
                 # The gateway can stop an episode automatically. Avoid stopping a replacement.
                 active = self.status()["recorder"]
                 if active.get("recording") and active.get("episode") == episode_id:
-                    print(self.stop())
+                    print(self.stop(outcome=outcome))
+                elif outcome is not None:
+                    raise CellError(f"Episode {episode_id} ended before its outcome could be saved.")
                 else:
                     print(f"Episode {episode_id} is no longer active. Check upload status.")
             except (CellError, KeyboardInterrupt) as exc:
