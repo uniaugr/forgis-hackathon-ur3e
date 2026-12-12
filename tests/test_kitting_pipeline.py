@@ -9,6 +9,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import kitting_pipeline as kp  # noqa: E402
+import scene_perception as sp  # noqa: E402
 import ur_ik as ik  # noqa: E402
 import ur_kinematics as kin  # noqa: E402
 from fake_cell import FakeCell  # noqa: E402
@@ -112,7 +113,7 @@ def test_stock_exhaustion_is_reported():
     st, cell, arm = make()
     # every beige is defective: both beige blocks end up rejected, the kit can never get its beige
     res = kp.KittingRun(arm, kp.ScriptedPicker(arm), ScriptInspector(defective_on={0, 1}), {"beige": 1}).run()
-    assert not res.success and "cannot provide" in res.reason and res.rejected == {"beige": 2}
+    assert not res.success and res.reason.startswith("needs reset") and res.rejected == {"beige": 2}
 
 
 def test_inspector_failure_rejects_the_block():
@@ -273,3 +274,243 @@ def test_travel_height_is_reachable_above_every_station():
     st, cell, arm = make()
     for xy in (st.source_xy, st.kit_xy, st.reject_xy):
         ik.solve(ik.tool_down_T([*xy, st.travel_z], st.yaw), arm.offset, arm.q())
+
+
+# ----------------------------------------------------------------------------- colour choice (the recipe logic)
+def C(**kw):
+    from collections import Counter
+
+    return Counter(kw)
+
+
+def test_choose_requested_most_first():
+    # recipe 3 blue 1 black 1 beige, everything in the box: blue is the most requested
+    c, why = kp.choose_color(C(blue=3, black=1, beige=1), C(blue=10, black=8, beige=2))
+    assert c == "blue" and "most requested" in why
+
+
+def test_choose_falls_back_to_most_visible_needed_colour():
+    # blue is wanted most but none is visible: the needed colour seen the most (black 6 > beige 2)
+    c, why = kp.choose_color(C(blue=3, black=1, beige=1), C(blue=0, black=6, beige=2))
+    assert c == "black" and "most visible" in why
+
+
+def test_choose_never_picks_an_unneeded_colour_and_asks_for_reset():
+    assert kp.choose_color(C(blue=2), C(blue=0, black=9, beige=2)) is None
+    assert kp.choose_color(C(), C(blue=5)) is None
+    assert kp.choose_color(C(blue=0, black=1), C(black=0, blue=7)) is None
+
+
+def test_choose_tie_goes_to_the_more_visible_colour():
+    c, _ = kp.choose_color(C(blue=2, black=2), C(blue=3, black=7))
+    assert c == "black"
+
+
+def test_choose_deprioritises_a_colour_that_keeps_failing():
+    c, _ = kp.choose_color(C(blue=3, black=1), C(blue=5, black=5), failures=C(blue=2), max_failures=2)
+    assert c == "black"
+    c, _ = kp.choose_color(C(blue=3), C(blue=5), failures=C(blue=2), max_failures=2)
+    assert c == "blue"  # nothing else usable: keep trying rather than give up
+
+
+# ----------------------------------------------------------------------------- the flow around the VLA
+class RecordingPicker:
+    """Scripted pick that records where the arm is when the VLA would be called."""
+
+    def __init__(self, arm, results=None):
+        self.arm, self.inner, self.at_pick, self.colors = arm, kp.ScriptedPicker(arm), [], []
+        self.results = iter(results) if results is not None else None
+
+    def pick(self, color):
+        self.at_pick.append(self.arm.tcp_xyz().copy())
+        self.colors.append(color)
+        res = self.inner.pick(color)
+        if self.results is not None and not next(self.results):
+            self.arm.cell.holding = False  # the grasp slipped
+            return kp.PickResult(False, "slipped")
+        return res
+
+
+def test_vla_is_called_from_the_hover_pose_3cm_above_the_box_and_arm_returns_there():
+    st, cell, arm = make()
+    picker = RecordingPicker(arm)
+    res = kp.KittingRun(arm, picker, kp.NullInspector(), {"blue": 3, "black": 1, "beige": 1}).run()
+    assert res.success, res.reason
+    assert picker.colors[0] == "blue"
+    for p in picker.at_pick:
+        assert np.allclose(p[:2], st.source_xy, atol=1e-4) and p[2] == pytest.approx(st.source_top_z + 0.03, abs=1e-4)
+    end = arm.tcp_xyz()
+    assert np.allclose(end[:2], st.source_xy, atol=1e-4) and end[2] == pytest.approx(st.hover_z, abs=1e-4)
+
+
+def test_failed_grasp_returns_to_hover_and_retries():
+    st, cell, arm = make()
+    picker = RecordingPicker(arm, results=[False, True])
+    run = kp.KittingRun(arm, picker, kp.NullInspector(), {"blue": 1})
+    res = run.run()
+    assert res.success and res.picks == 2 and res.kit == {"blue": 1}
+    assert not cell.releases or len(cell.releases) == 1  # only the successful piece was dropped (in the kit)
+
+
+def test_inspect_pose_is_visited_between_pick_and_place_when_taught():
+    st, cell, arm = make()
+    st.inspect_joints = tuple(np.array(HOME) + [0.2, 0.0, 0.0, 0.0, 0.0, 0.0])
+    st.observe_joints = HOME
+    res = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}).run()
+    assert res.success
+    joint_moves = [d for k, d in cell.log if k == "move_j"]
+    assert any(np.allclose(d, st.inspect_joints, atol=1e-6) for d in joint_moves)
+    kinds = [k for k, _ in cell.log]
+    assert kinds.index("gripper_close") < next(i for i, (k, d) in enumerate(cell.log) if k == "move_j" and np.allclose(d, st.inspect_joints, atol=1e-6))
+
+
+def test_real_run_requires_an_inspect_pose():
+    st, cell, arm = make()
+    res = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}, cfg=kp.RunConfig(require_inspect_pose=True)).run()
+    assert not res.success and "inspect pose" in res.reason and not any(c[0].startswith("move") for c in cell.log)
+
+
+class StubScenes:
+    def __init__(self, st, **override):
+        self.st, self.override, self.n = st, override, 0
+
+    def observe(self):
+        self.n += 1
+        kw = dict(source_xy=self.st.source_xy, kit_xy=self.st.kit_xy, reject_xy=self.st.reject_xy,
+                  counts=C(blue=10, black=8, beige=2), notes=[], reliable=True)
+        kw.update(self.override)
+        return sp.Scene(**kw)
+
+
+def test_detected_box_centre_is_used_for_the_drop():
+    st, cell, arm = make()
+    kit = (st.kit_xy[0] + 0.03, st.kit_xy[1] - 0.02)  # the box is a bit off its nominal place
+    run = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}, scenes=StubScenes(st, kit_xy=kit))
+    assert run.run().success
+    assert near(cell.releases[0]["xyz"], kit, tol=0.005)
+
+
+def test_box_detected_too_far_from_its_nominal_place_is_refused_without_moving_to_it():
+    st, cell, arm = make()
+    run = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1},
+                        scenes=StubScenes(st, kit_xy=(st.kit_xy[0] + 0.15, st.kit_xy[1])))
+    res = run.run()
+    assert not res.success and "not believing" in res.reason and not any(k in ("gripper_close",) for k, _ in cell.log)
+
+
+def test_unreliable_perception_stops_the_run():
+    st, cell, arm = make()
+    scenes = StubScenes(st, reliable=False, notes=["arm in view?"], counts=C())
+    res = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}, scenes=scenes).run()
+    assert not res.success and res.reason.startswith("perception unreliable") and scenes.n == 2 and "gripper_close" not in [k for k, _ in cell.log]
+
+
+def test_needs_reset_hook_is_called_and_can_continue_the_run():
+    st, cell, arm = make()
+    seen = []
+
+    class Reset:
+        def __init__(self):
+            self.done = False
+
+        def reset(self, scene):
+            seen.append(dict(scene.counts))
+            self.done = True
+            return True
+
+    class Scenes(StubScenes):
+        def observe(self):
+            sc = super().observe()
+            sc.counts = C(blue=0, black=4) if not reset.done else C(blue=5, black=4)  # no blue until the reset happened
+            return sc
+
+    reset = Reset()
+    res = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}, scenes=Scenes(st), resetter=reset).run()
+    assert seen and res.success
+
+
+def test_no_reset_logic_means_stop_with_a_clear_reason():
+    st, cell, arm = make()
+    scenes = StubScenes(st, counts=C(black=4))
+    res = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}, scenes=scenes).run()
+    assert not res.success and res.reason.startswith("needs reset") and cell.log.count(("gripper_close", True)) == 0
+
+
+# ----------------------------------------------------------------------------- perception
+def test_homography_roundtrip_and_degenerate_input():
+    true = np.array([[0.6, 0.05, -0.1], [-0.04, -0.55, 0.2], [0.02, 0.01, 1.0]])
+    pix = [(0.1, 0.1), (0.9, 0.15), (0.85, 0.9), (0.12, 0.8), (0.5, 0.5), (0.3, 0.6)]
+
+    def apply(u, v):
+        p = true @ np.array([u, v, 1.0])
+        return p[:2] / p[2]
+
+    xy = [apply(*p) for p in pix]
+    p2t = sp.PixelToTable.from_pairs(pix, xy)
+    assert p2t.residual_m(pix, xy) < 1e-9
+    assert np.allclose(p2t.to_xy(0.4, 0.4), apply(0.4, 0.4), atol=1e-9)
+    assert np.allclose(p2t.to_norm_px(*p2t.to_xy(0.7, 0.2)), (0.7, 0.2), atol=1e-9)
+    with pytest.raises(ValueError):
+        sp.PixelToTable.from_pairs([(0, 0), (1, 1), (2, 2), (3, 3)], [(0, 0), (1, 1), (2, 2), (3, 3)])  # collinear
+
+
+def _synthetic_overhead(w=960, h=960):
+    """A flat top-down fake: white table, grey crate with a few coloured rectangles, a green box. Returns the image and truth."""
+    import cv2
+
+    img = np.full((h, w, 3), 245, np.uint8)
+    cv2.rectangle(img, (300, 300), (700, 590), (130, 130, 130), -1)  # crate (grey): 400x290 px
+    for (x, y), bgr in {(380, 380): (160, 60, 20), (480, 420): (160, 60, 20), (560, 500): (160, 60, 20),  # 3 blue
+                        (400, 500): (60, 100, 150)}.items():  # 1 beige-ish (BGR of H~20)
+        cv2.rectangle(img, (x, y), (x + 38, y + 30), bgr, -1)
+    cv2.rectangle(img, (100, 300), (240, 460), (40, 140, 40), -1)  # kit bin (green)
+    return img
+
+
+def test_piece_counter_on_a_synthetic_frame():
+    cv2 = pytest.importorskip("cv2")
+    img = _synthetic_overhead()
+    cfg = sp.VisionConfig()
+    px_per_m = 400 / 0.384
+    cfg.piece_area_m2 = {"blue": 38 * 30 / px_per_m**2, "black": 0.0012, "beige": 38 * 30 / px_per_m**2}
+    counts = sp.count_pieces(img, ((500.0, 445.0), (400.0, 290.0), 0.0), cfg)
+    assert counts["blue"] == 3 and counts["beige"] == 1 and counts["black"] == 0
+    green = sp.detect_box(img, cfg.green)
+    assert green is not None and abs(green[0] - 170) < 3 and abs(green[1] - 380) < 3
+
+
+REAL = Path("/Users/jojo/.t3/projects/forgis-hackathon-ur3e/captures/real_ref/cam2_live.jpg")
+
+
+@pytest.mark.skipif(not REAL.exists(), reason="local real cam2 reference frame not available")
+def test_piece_counter_on_the_real_cam2_frame():
+    cv2 = pytest.importorskip("cv2")
+    img = cv2.imread(str(REAL))
+    # the crate rectangle read off this frame (the arm is over the crate in it, so the automatic crate finder is not used)
+    counts = sp.count_pieces(img, ((1478.0, 1500.0), (1573.0, 1103.0), 0.0), sp.VisionConfig())
+    assert counts["blue"] == 3 and counts["beige"] == 2 and counts["black"] >= 1  # black is inflated by the arm's dark gripper here
+    assert sp.detect_box(img, sp.VisionConfig().green) is not None
+    # with the arm in view the grey blob is arm + crate: the scene must say "not reliable", not guess
+    k = 1 / 1.442  # metres per normalised pixel at 4096 px/m on a 2840 px frame
+    to_xy = lambda u, v: (0.36 - (v - 0.528) * k, -0.245 + (u - 0.520) * k)  # noqa: E731 - crate centre at (0.36, -0.245)
+    corners = [(0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8)]
+    p2t = sp.PixelToTable.from_pairs(corners, [to_xy(*c) for c in corners])
+    stations = kp.Stations()
+    scene = sp.CameraScene(None, stations, p2t).observe_image(img)
+    assert scene.reliable is False and scene.notes
+
+
+def test_camera_scene_finds_box_centres_and_counts_on_a_clean_frame():
+    pytest.importorskip("cv2")
+    img = _synthetic_overhead()
+    k = 1 / 1.085  # 400 px = 0.384 m on a 960 px frame
+    to_xy = lambda u, v: (0.36 - (v - 0.4635) * k, -0.245 + (u - 0.5208) * k)  # noqa: E731
+    corners = [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)]
+    p2t = sp.PixelToTable.from_pairs(corners, [to_xy(*c) for c in corners])
+    st = kp.Stations(kit_xy=to_xy(170 / 960, 380 / 960), reject_xy=(0.162, -0.145))
+    scene = sp.CameraScene(None, st, p2t).observe_image(img)
+    assert scene.reliable, scene.notes
+    assert np.allclose(scene.source_xy, (0.36, -0.245), atol=0.005)
+    assert np.allclose(scene.kit_xy, st.kit_xy, atol=0.005)
+    assert "reject box not found" in scene.notes  # none drawn: the nominal place is kept, and the note says so
+    assert scene.counts["blue"] == 3

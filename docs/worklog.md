@@ -2,12 +2,15 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
-## 2026-12-12: Pipeline shell + IK path checks (Joseph, branch `joseph/pipeline-shell`, not pushed)
-- `scripts/kitting_pipeline.py`: instruction parser, `Stations`, `Arm` (every path verified before it is sent), GR00T / scripted
-  pickers, Qwen inspector adapter, `KittingRun` state machine with event log + `status.json`. `scripts/ur_ik.py`: closed-form
-  UR3 IK + straight-line planner. `scripts/fake_cell.py`: virtual cell for tests and dry runs. See `docs/pipeline.md`.
-- Finding: tool-down reach above the source crate tops out at z = 0.20 m, so carry height is 0.19 m; preflight checks this.
-- Not done: stations are the sim twin's numbers; nothing has moved the real arm; GrootPicker is tested with a fake policy only.
+## 2026-12-12: Pipeline shell + IK path checks + head-camera perception (Joseph, branch `joseph/pipeline-shell`, not pushed)
+- `scripts/kitting_pipeline.py`: recipe -> observe -> choose colour (most requested seen, else most visible needed, else NEEDS_RESET) ->
+  hover 3 cm above the grey box centre -> VLA pick -> back to hover (retry on failure) -> head-camera defect check -> drop at the
+  detected box centre -> back to hover. `scripts/ur_ik.py` verifies every path before it is sent (the cell's `move_l`/`move_j` do
+  the moving). `scripts/scene_perception.py` + `scripts/calibrate_overhead.py`: box centres and piece counts from cam2. `scripts/fake_cell.py`:
+  virtual cell for tests / dry runs. See `docs/pipeline.md`.
+- Finding: tool-down reach above the source crate tops out at z = 0.20 m; the pre-flight checks the detected centres every cycle.
+- Not done: camera calibration, taught stations / inspect pose, reset logic; HSV tuned on one real frame; nothing has moved the real
+  arm; GrootPicker is tested with a fake policy only. "3 cm high" vs the policy's 0.19 m start height needs a decision (docs/pipeline.md).
 
 ## 2026-12-12: Sim data generator made ready for GR00T (box poses, real jumble, grasp check, QC) + training smoke test (Joseph)
 Milestone: start above the middle of the grey crate, grip the piece of the asked colour from 20 jumbled pieces

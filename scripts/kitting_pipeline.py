@@ -1,32 +1,37 @@
 #!/usr/bin/env python3
-"""Outer shell of the kitting pipeline: instruction -> repeated (pick -> inspect -> place) until the kit is right.
+"""Outer shell of the kitting pipeline: a colour recipe -> repeated (observe, pick, check, place) until the kit is right.
 
-    "2 blue, 2 black, 1 beige"
-        -> for each block still needed:  go above the source crate
-                                         PICK     the learned policy (GR00T) grips a block of that colour and lifts it
-                                         CHECK    the gripper really holds something, else retry
-                                         INSPECT  Qwen inspector: colour + defect -> kit | reject | return_to_source
-                                         PLACE    IK-planned, safety-checked transfer to the kit / reject bin / back
-        -> stop when the kit has the five blocks, the clock runs out, or a stop is requested.
+    "3 blue, 1 black, 1 beige"
+      loop until the kit is complete / the clock runs out / stop / too many misses:
+        OBSERVE   arm out of the head camera's view: detect the centres of the grey (source), kit and reject boxes and
+                  count the pieces of each colour in the grey box
+        CHOOSE    1. the colour still requested the most (and seen in the box)   2. else the needed colour seen the most
+                  3. else: nothing usable is visible -> NEEDS_RESET (reset logic is a hook, not written yet)
+        HOVER     IK to the grey box centre, 3 cm above its rim
+        PICK      ask the VLA (GR00T) to grasp that colour, then ALWAYS return to the hover pose
+                  failed -> open gripper, retry (re-observe, colour re-chosen; a colour that fails twice is deprioritised)
+        CHECK     held piece goes to the head camera (taught pose); Qwen inspector: colour + defect -> kit | reject | back
+        PLACE     to the centre of the destination box, drop, then return to the hover pose above the grey box
 
 Pieces (each one a plain class you can swap or test alone):
-  Stations      where things are (source crate, kit bin, reject bin, heights). From config/sim_layout.json, overridden by
-                config/stations.json (taught on the real cell: see docs/pipeline.md). Heights are NOT measured yet.
-  Arm           the one place that moves the robot. The cell's move_l / move_j do the motion; ur_ik is only used to
-                verify each path (workspace box, table height, joint limits, no branch flip) BEFORE the command is sent.
-  PickPolicy    GrootPicker (closed loop, the learned policy) or ScriptedPicker (open loop, for tests and fallback).
-  Inspector     HttpInspector (scripts/defect_inspector_*.py service) or NullInspector.
+  Stations      nominal geometry (sim twin until taught: config/stations.json); the live box centres come from the camera
+  Arm           the one place that moves the robot. The cell's move_l / move_j do the motion; ur_ik only VERIFIES each path
+                (workspace box, table height, joint limits, no branch flip) BEFORE the command is sent.
+  Scene source  scene_perception.CameraScene (head camera) or BookkeepingScene (no vision: sim, tests, dry runs)
+  PickPolicy    GrootPicker (closed loop, the learned policy) or ScriptedPicker (open loop, for tests and fallback)
+  Inspector     HttpInspector (scripts/defect_inspector_*.py service) or NullInspector
   KittingRun    the state machine, with an event log (runs/<ts>/events.jsonl) and a status.json the UI can poll.
 
 Run:
-  python scripts/kitting_pipeline.py --sim --instruction "2 blue, 2 black, 1 beige"      # pure simulation, no network
-  python scripts/kitting_pipeline.py --instruction "..." --picker groot --inspector http   # DRY RUN on the live cell:
+  python scripts/kitting_pipeline.py --sim --instruction "3 blue, 1 black, 1 beige"       # pure simulation, no network
+  python scripts/kitting_pipeline.py --instruction "..." --picker groot --inspector http    # DRY RUN on the live cell:
                                                     reads state/cameras, calls the policy, moves NOTHING
-  python scripts/kitting_pipeline.py ... --execute                                      # moves the arm (see below)
+  python scripts/kitting_pipeline.py ... --execute                                        # moves the arm (see below)
 
-SAFETY (CLAUDE.md applies): --execute needs config/workspace_box.json (or --box) and "someone at the emergency stop"
-confirmed at the prompt; Ctrl-C calls cell.stop(); an IK or safety failure aborts the run instead of improvising.
-Teleop or touching a part during a run disqualifies that run: this script never asks for human input once started.
+SAFETY (CLAUDE.md applies): --execute needs config/workspace_box.json (or --box), taught stations, the camera calibration
+(config/overhead_homography.json), a taught inspect pose, and "someone at the emergency stop" confirmed at the prompt;
+Ctrl-C calls cell.stop(); a box detected far from where it should be, an IK or a safety failure aborts the run instead
+of improvising. Teleop or touching a part during a run disqualifies that run: no human input once started.
 """
 
 from __future__ import annotations
@@ -49,6 +54,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ur_ik as ik  # noqa: E402
+from scene_perception import HOMOGRAPHY_FILE, BookkeepingScene  # noqa: E402
 import ur_kinematics as kin  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
@@ -94,9 +100,15 @@ class Stations:
     release_clearance_m: float = 0.03  # tool z above a container's rim when the block is let go
     yaw: float = YAW_POLICY_START  # tool heading kept for the whole run (what the policy was trained on)
     min_tool_z: float = 0.012  # the tool tip never below this (table / crate floor)
-    inspect_joints: tuple[float, ...] | None = None  # optional taught pose that shows the held block to a camera
+    hover_above_rim_m: float = 0.03  # "3 cm high": tool z above the grey box rim while hovering over its centre
+    inspect_joints: tuple[float, ...] | None = None  # taught pose that shows the held piece to the head camera
+    observe_joints: tuple[float, ...] | None = None  # taught pose with the arm out of the head camera's view; default: home
     home_joints: tuple[float, ...] | None = None  # default: MotionPrimitives' taught home
     calibrated: bool = False  # True once config/stations.json has measured values
+
+    @property
+    def hover_z(self) -> float:
+        return self.source_top_z + self.hover_above_rim_m
 
     @classmethod
     def load(cls, layout: Path = REPO / "config" / "sim_layout.json", taught: Path = REPO / "config" / "stations.json") -> "Stations":
@@ -118,7 +130,7 @@ class Stations:
         if Path(taught).exists():
             data = json.loads(Path(taught).read_text())
             data.pop("_note", None)
-            for key in ("source_xy", "kit_xy", "reject_xy", "inspect_joints", "home_joints"):
+            for key in ("source_xy", "kit_xy", "reject_xy", "inspect_joints", "observe_joints", "home_joints"):
                 if data.get(key) is not None:
                     data[key] = tuple(data[key])
             for key, value in data.items():
@@ -188,12 +200,17 @@ class Arm:
         self.check_path(path, what)  # raises SafetyError: box, table, joint limits
         self.cell.move_l(ik.T_to_pose(goal), speed=speed or self.lim.line_speed)
 
-    def preflight(self) -> list[str]:
+    def preflight(self, source_xy=None, kit_xy=None, reject_xy=None) -> list[str]:
         """Every pose the run will visit, checked for reachability (tool down, fixed heading) from the current arm
-        pose. Returns the problems found (empty = fine), before anything moves."""
+        pose, for the given (e.g. camera-detected) box centres. Returns the problems found (empty = fine)."""
         st, q0, problems = self.st, self.q(), []
-        for name, xy, top in (("source", st.source_xy, st.source_top_z), ("kit", st.kit_xy, st.kit_top_z), ("reject", st.reject_xy, st.reject_top_z)):
-            for what, z in (("start/travel", st.travel_z), ("start", st.start_z), ("release", top + st.release_clearance_m)):
+        boxes = (("source", source_xy or st.source_xy, st.source_top_z), ("kit", kit_xy or st.kit_xy, st.kit_top_z),
+                 ("reject", reject_xy or st.reject_xy, st.reject_top_z))
+        for name, xy, top in boxes:
+            zs = [("travel", st.travel_z), ("release", top + st.release_clearance_m)]
+            if name == "source":
+                zs.append(("hover", st.hover_z))
+            for what, z in zs:
                 p = np.array([*xy, z])
                 try:
                     q = ik.solve(ik.tool_down_T(p, st.yaw), self.offset, q0, self.jmin, self.jmax)
@@ -201,6 +218,29 @@ class Arm:
                 except (ik.IKError, SafetyError) as exc:
                     problems.append(f"{name} {what} z={z:.3f}: {exc}")
         return problems
+
+    def is_tool_down(self, tol_deg: float = 8.0) -> bool:
+        return float(-self.tcp_T()[2, 2]) >= math.cos(math.radians(tol_deg))
+
+    def go(self, xyz, what: str = "go") -> None:
+        """Safe transit to a tool-down pose: straight up to travel height, a verified joint-space transfer, straight down.
+        A short vertical move is just a line."""
+        st, goal, p = self.st, np.asarray(xyz, float), self.tcp_xyz()
+        if self.is_tool_down() and float(np.linalg.norm(p[:2] - goal[:2])) < 0.02:
+            self.line_to(goal, what=what)
+            return
+        transit_z = max(st.travel_z, float(goal[2]))
+        if self.is_tool_down() and p[2] < transit_z - 0.01:
+            self.line_to((*p[:2], transit_z), what=f"{what}: rise")
+        self.joint_to_pose((*goal[:2], transit_z), what=f"{what}: transfer")
+        if goal[2] < transit_z - 0.005:
+            self.line_to(goal, what=f"{what}: descend")
+
+    def go_joints(self, q, what: str) -> None:
+        """Same, to a taught joint pose (observe / inspect): rise first if the tool is down and low."""
+        if self.is_tool_down() and self.tcp_xyz()[2] < self.st.travel_z - 0.01:
+            self.line_to((*self.tcp_xyz()[:2], self.st.travel_z), what=f"{what}: rise")
+        self.joint_to(np.asarray(q, float), what)
 
     # -- joint-space transfer between two verified poses (for big repositioning, away from the objects)
     def joint_to_pose(self, xyz, yaw: float | None = None, what: str = "transfer") -> None:
@@ -216,12 +256,14 @@ class Arm:
         self.check_path(path, what)  # the joint-space arc is sampled too, not only its end
         self.cell.move_j(q1.tolist(), speed=self.lim.joint_move_speed)
 
-    def home(self) -> None:
+    def home_joints(self) -> np.ndarray | None:
         if self.prim is not None:
-            q1 = np.array(self.prim._poses["home"])
-        elif self.st.home_joints is not None:
-            q1 = np.array(self.st.home_joints)
-        else:
+            return np.array(self.prim._poses["home"])
+        return None if self.st.home_joints is None else np.array(self.st.home_joints)
+
+    def home(self) -> None:
+        q1 = self.home_joints()
+        if q1 is None:
             raise SafetyError("no home pose: pass MotionPrimitives or Stations.home_joints")
         self.joint_to(q1, "home")
 
@@ -266,11 +308,11 @@ class ScriptedPicker:
         self.arm, self.grasp_z, self.lift_z = arm, grasp_z, lift_z
 
     def pick(self, color: str) -> PickResult:
-        st = self.arm.st
+        st, xy = self.arm.st, self.arm.tcp_xyz()[:2]  # straight down from wherever the hover pose is
         self.arm.gripper_open()
-        self.arm.line_to((*st.source_xy, self.grasp_z), what="pick: descend")
+        self.arm.line_to((*xy, self.grasp_z), what="pick: descend")
         g = self.arm.gripper_close()
-        self.arm.line_to((*st.source_xy, self.lift_z or st.start_z), what="pick: lift")
+        self.arm.line_to((*xy, self.lift_z or st.start_z), what="pick: lift")
         return PickResult(bool(g.get("grip_detected")), "scripted pick", 0)
 
 
@@ -367,12 +409,15 @@ class HttpInspector:
 # ============================================================================= run
 class Phase(str, Enum):
     IDLE = "idle"
-    TO_SOURCE = "to_source"
+    OBSERVE = "observe"
+    CHOOSE = "choose"
+    HOVER = "hover"
     PICK = "pick"
     INSPECT = "inspect"
     PLACE_KIT = "place_kit"
     PLACE_REJECT = "place_reject"
     RETURN_SOURCE = "return_source"
+    NEEDS_RESET = "needs_reset"
     DONE = "done"
     FAILED = "failed"
     STOPPED = "stopped"
@@ -383,6 +428,10 @@ class RunConfig:
     time_limit_s: float = 600.0  # the demo is 10 minutes
     max_picks: int = 24
     max_consecutive_misses: int = 3
+    max_color_failures: int = 2  # a colour that failed this many times in a row is deprioritised
+    max_box_shift_m: float = 0.06  # a detected box centre farther than this from its nominal place is not believed
+    max_unreliable_views: int = 2  # observations in a row where the crate could not be found
+    require_inspect_pose: bool = False  # True for real runs: the held piece must be shown to the head camera
 
 
 @dataclass
@@ -393,6 +442,37 @@ class RunResult:
     rejected: dict[str, int]
     picks: int
     elapsed_s: float
+
+
+def choose_color(remaining, observed, failures=None, max_failures: int = 2) -> tuple[str, str] | None:
+    """Which colour to ask the VLA for. Returns (colour, why) or None (nothing usable: the box needs a reset).
+
+    1. the colour requested the most that is still needed AND seen in the grey box (ties: the one seen more);
+    2. else the needed colour seen the most in the grey box;
+    3. else None.
+    A colour that failed `max_failures` times in a row is skipped while another usable colour exists.
+    """
+    failures = failures or {}
+    needed = [c for c in COLORS if remaining.get(c, 0) > 0]
+    seen = [c for c in needed if observed.get(c, 0) > 0]
+    if not seen:
+        return None
+    fresh = [c for c in seen if failures.get(c, 0) < max_failures]
+    usable = fresh or seen
+    top = max(remaining[c] for c in needed)
+    most_requested = [c for c in usable if remaining[c] == top]
+    if most_requested:
+        c = max(most_requested, key=lambda c: (observed[c], -COLORS.index(c)))
+        return c, f"most requested ({remaining[c]} still needed, {observed[c]} seen)"
+    c = max(usable, key=lambda c: (observed[c], remaining[c], -COLORS.index(c)))
+    return c, f"most visible of the needed ({observed[c]} seen, {remaining[c]} still needed)"
+
+
+class NoReset:
+    """Placeholder for the reset logic (bring pieces back into reach / ask the judges to reshuffle). Never resets."""
+
+    def reset(self, scene) -> bool:
+        return False
 
 
 class EventLog:
@@ -425,17 +505,22 @@ class EventLog:
 
 class KittingRun:
     def __init__(self, arm: Arm, picker: PickPolicy, inspector: Inspector, need: dict[str, int], cfg: RunConfig | None = None,
-                 log: EventLog | None = None, stop: threading.Event | None = None, clock=time.monotonic) -> None:
+                 log: EventLog | None = None, stop: threading.Event | None = None, clock=time.monotonic,
+                 scenes=None, resetter=None) -> None:
         self.arm, self.picker, self.inspector = arm, picker, inspector
         self.cfg, self.log, self.stop, self.clock = cfg or RunConfig(), log or EventLog(None), stop or threading.Event(), clock
         self.need = Counter(need)
         self.remaining = Counter(need)
         self.kit: Counter = Counter()
         self.rejected: Counter = Counter()
-        self.stock = Counter(STOCK)  # blocks still in the source bin, by colour
+        self.stock = Counter(STOCK)  # our own tally of what is left in the source bin (used when there is no camera)
+        self.scenes = scenes if scenes is not None else BookkeepingScene(arm.st, self.stock)
+        self.resetter = resetter or NoReset()
+        self.failures: Counter = Counter()
         self.picks = 0
         self.phase = Phase.IDLE
         self.t0 = clock()
+        self.scene = None
 
     # -- helpers
     def _set(self, phase: Phase, **info) -> None:
@@ -443,36 +528,55 @@ class KittingRun:
         self.log.status(phase=phase.value, need=dict(self.need), kit=dict(self.kit), rejected=dict(self.rejected),
                         picks=self.picks, elapsed_s=round(self.clock() - self.t0, 1), **info)
 
-    def next_color(self) -> str | None:
-        """Scarcest needed colour first (only 2 beige in the bin), skipping colours the bin has run out of."""
-        options = [c for c, n in self.remaining.items() if n > 0 and self.stock[c] > 0]
-        return min(options, key=lambda c: (self.stock[c], c)) if options else None
+    def _observe(self):
+        """Arm out of the way, then look: box centres + piece counts. Boxes far from where they belong are refused."""
+        arm, st = self.arm, self.arm.st
+        self._set(Phase.OBSERVE)
+        q_obs = None if st.observe_joints is None else np.array(st.observe_joints)
+        if q_obs is None:
+            q_obs = arm.home_joints()
+        if q_obs is not None and float(np.max(np.abs(arm.q() - q_obs))) > 0.05:
+            arm.go_joints(q_obs, "to observe pose")
+        scene = self.scenes.observe()
+        self.log.event("observe", source=np.round(scene.source_xy, 3).tolist(), kit=np.round(scene.kit_xy, 3).tolist(),
+                       reject=np.round(scene.reject_xy, 3).tolist(), counts=dict(scene.counts), reliable=scene.reliable,
+                       notes=scene.notes)
+        if scene.reliable:
+            for name, xy, nominal in (("source", scene.source_xy, st.source_xy), ("kit", scene.kit_xy, st.kit_xy),
+                                      ("reject", scene.reject_xy, st.reject_xy)):
+                d = float(np.linalg.norm(np.subtract(xy, nominal)))
+                if d > self.cfg.max_box_shift_m:
+                    raise SafetyError(f"the {name} box is detected {d * 100:.0f} cm from where it should be: not believing it")
+            problems = arm.preflight(scene.source_xy, scene.kit_xy, scene.reject_xy)
+            if problems:
+                raise SafetyError("preflight: " + "; ".join(problems))
+        return scene
 
-    def _above_source(self) -> None:
+    def _hover(self, scene) -> None:
+        self._set(Phase.HOVER)
+        self.arm.go((*scene.source_xy, self.arm.st.hover_z), "hover above the grey box")
+
+    def _inspect_pose(self) -> None:
         st = self.arm.st
-        self._set(Phase.TO_SOURCE)
-        z_now = float(self.arm.tcp_xyz()[2])
-        if z_now < st.start_z - 0.02:  # never swing sideways low: rise first
-            self.arm.line_to((*self.arm.tcp_xyz()[:2], st.travel_z), what="rise")
-        self.arm.joint_to_pose((*st.source_xy, st.start_z), what="to source")
+        if st.inspect_joints is not None:
+            self.arm.go_joints(st.inspect_joints, "to the head camera")
+        else:
+            self.log.event("inspect_pose", note="no taught head-camera pose: inspecting from where the arm is")
 
-    def _carry_to(self, xy, top_z: float, what: str) -> None:
+    def _drop_at(self, xy, top_z: float, what: str) -> None:
         st, arm = self.arm.st, self.arm
-        arm.line_to((*arm.tcp_xyz()[:2], st.travel_z), what=f"{what}: rise")
-        arm.joint_to_pose((*xy, st.travel_z), what=f"{what}: transfer")
-        arm.line_to((*xy, top_z + st.release_clearance_m), what=f"{what}: descend")
+        arm.go((*xy, top_z + st.release_clearance_m), what)
         arm.gripper_open()
         arm.line_to((*xy, st.travel_z), what=f"{what}: retreat")
 
     # -- the loop
     def run(self) -> RunResult:
-        cfg, misses = self.cfg, 0
+        cfg, misses, unreliable = self.cfg, 0, 0
         self.log.event("start", need=dict(self.need))
         try:
             self.arm.ready()
-            problems = self.arm.preflight()
-            if problems:
-                raise SafetyError("preflight: " + "; ".join(problems))
+            if cfg.require_inspect_pose and self.arm.st.inspect_joints is None:
+                raise SafetyError("no head-camera inspect pose taught (config/stations.json: inspect_joints)")
             while sum(self.remaining.values()) > 0:
                 if self.stop.is_set():
                     return self._end(Phase.STOPPED, False, "stop requested")
@@ -480,29 +584,51 @@ class KittingRun:
                     return self._end(Phase.FAILED, False, "time limit")
                 if self.picks >= cfg.max_picks or misses >= cfg.max_consecutive_misses:
                     return self._end(Phase.FAILED, False, "too many failed picks" if misses else "pick limit")
-                color = self.next_color()
-                if color is None:
-                    return self._end(Phase.FAILED, False, "the source bin cannot provide what is still needed")
 
-                self._above_source()
+                scene = self.scene = self._observe()
+                if not scene.reliable:
+                    unreliable += 1
+                    if unreliable >= cfg.max_unreliable_views:
+                        return self._end(Phase.FAILED, False, "perception unreliable: " + "; ".join(scene.notes))
+                    continue
+                unreliable = 0
+
+                self._set(Phase.CHOOSE)
+                choice = choose_color(self.remaining, scene.counts, self.failures, cfg.max_color_failures)
+                if choice is None:
+                    self._set(Phase.NEEDS_RESET, seen=dict(scene.counts))
+                    self.log.event("needs_reset", seen=dict(scene.counts), need={c: n for c, n in self.remaining.items() if n > 0})
+                    if self.resetter.reset(scene):
+                        continue
+                    return self._end(Phase.NEEDS_RESET, False,
+                                     f"needs reset: no needed colour visible in the grey box (seen {dict(scene.counts)}, "
+                                     f"still need {dict((c, n) for c, n in self.remaining.items() if n > 0)})")
+                color, why = choice
+                self.log.event("choose", color=color, why=why)
+
+                self._hover(scene)
                 self._set(Phase.PICK, target=color)
                 self.picks += 1
+                self.arm.gripper_open()
                 res = self.picker.pick(color)
                 self.log.event("pick", target=color, ok=res.ok, reason=res.reason, steps=res.steps)
+                self._hover(scene)  # always back above the grey box centre after the VLA
                 if not res.ok:
                     misses += 1
+                    self.failures[color] += 1
                     self.arm.gripper_open()
-                    continue
+                    continue  # retry: observe again, choose again
                 misses = 0
+                self.failures.clear()
 
                 needed = [c for c, n in self.remaining.items() if n > 0]
                 self._set(Phase.INSPECT, target=color)
-                if self.arm.st.inspect_joints is not None:
-                    self.arm.joint_to(np.array(self.arm.st.inspect_joints), "to inspection pose")
+                self._inspect_pose()
                 v = self.inspector.inspect(color, needed)
                 self.log.event("inspect", target=color, color=v.color, defective=v.is_defective, conf=round(v.confidence, 2),
                                decision=v.decision, reason=v.reason)
-                self._place(v, color)
+                self._place(v, scene)
+                self._hover(scene)  # and back to the grey box centre
             return self._end(Phase.DONE, True, "kit complete")
         except KeyboardInterrupt:
             self._emergency("Ctrl-C")
@@ -514,22 +640,22 @@ class KittingRun:
             self._emergency(str(exc))
             return self._end(Phase.FAILED, False, f"ik: {exc}")
 
-    def _place(self, v: Verdict, asked: str) -> None:
+    def _place(self, v: Verdict, scene) -> None:
         st, color = self.arm.st, (v.color if v.color in COLORS else None)
         if v.decision == "kit" and color is not None and self.remaining[color] > 0 and not v.is_defective:
             self._set(Phase.PLACE_KIT, color=color)
-            self._carry_to(st.kit_xy, st.kit_top_z, "kit")
+            self._drop_at(scene.kit_xy, st.kit_top_z, "kit")
             self.kit[color] += 1
             self.remaining[color] -= 1
             self.stock[color] -= 1
             self.log.event("placed", where="kit", color=color)
         elif v.decision == "return_to_source" and not v.is_defective and color is not None:
             self._set(Phase.RETURN_SOURCE, color=color)
-            self._carry_to(st.source_xy, st.source_top_z, "return")
+            self._drop_at(scene.source_xy, st.source_top_z, "return")
             self.log.event("placed", where="source", color=color)
         else:  # reject: defective, unknown, low confidence, or anything the rules above did not accept
             self._set(Phase.PLACE_REJECT, color=color or "unknown")
-            self._carry_to(st.reject_xy, st.reject_top_z, "reject")
+            self._drop_at(scene.reject_xy, st.reject_top_z, "reject")
             self.rejected[color or "unknown"] += 1
             if color is not None:
                 self.stock[color] -= 1
@@ -562,7 +688,10 @@ def load_box(arg) -> tuple[np.ndarray, np.ndarray] | None:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--instruction", required=True, help='e.g. "2 blue, 2 black, 1 beige"')
+    ap.add_argument("--instruction", required=True, help='the colour recipe, e.g. "3 blue, 1 black, 1 beige"')
+    ap.add_argument("--vision", choices=("auto", "camera", "none"), default="auto",
+                    help="box centres + piece counts from the head camera (needs config/overhead_homography.json), or nominal "
+                         "positions + our own tally. auto: camera when calibrated")
     ap.add_argument("--sim", action="store_true", help="pure simulation: no network, scripted picker, null inspector")
     ap.add_argument("--execute", action="store_true", help="really move the arm (default: dry run on the live cell, nothing sent)")
     ap.add_argument("--picker", choices=("groot", "scripted"), default="groot")
@@ -607,6 +736,10 @@ def main(argv=None) -> int:
                 sys.exit("no workspace box: run scripts/measure_workspace.py first (or --box). Refusing to move the arm.")
             if not stations.calibrated:
                 sys.exit("config/stations.json is missing: the bin positions are still the sim twin's. Teach them first (docs/pipeline.md).")
+            if stations.inspect_joints is None:
+                sys.exit("config/stations.json has no inspect_joints: teach the pose that shows the held piece to the head camera.")
+            if args.vision == "none" or (args.vision == "auto" and not HOMOGRAPHY_FILE.exists()):
+                sys.exit("no camera calibration: run scripts/calibrate_overhead.py first. Refusing to move the arm.")
             if input("Someone at the emergency stop and the area clear? Enter to start, anything else + Enter quits: ").strip():
                 return 0
             cell = live
@@ -636,9 +769,18 @@ def main(argv=None) -> int:
         picker = ScriptedPicker(arm)
     inspector: Inspector = HttpInspector(cell, args.inspector_url) if args.inspector == "http" else NullInspector()
 
+    scenes = None  # None: KittingRun's own bookkeeping (nominal boxes + tally)
+    if not args.sim and (args.vision == "camera" or (args.vision == "auto" and HOMOGRAPHY_FILE.exists())):
+        from scene_perception import CameraScene, PixelToTable  # noqa: PLC0415
+
+        scenes = CameraScene(cell, stations, PixelToTable.load())
+    elif not args.sim:
+        print("NO VISION: using nominal box positions and our own piece tally (dry run only).")
+
     stop = threading.Event()
     log = EventLog(run_dir)
-    run = KittingRun(arm, picker, inspector, need, RunConfig(time_limit_s=args.time_limit), log, stop)
+    cfg = RunConfig(time_limit_s=args.time_limit, require_inspect_pose=args.execute)
+    run = KittingRun(arm, picker, inspector, need, cfg, log, stop, scenes=scenes)
     try:
         result = run.run()
     finally:
