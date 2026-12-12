@@ -1,0 +1,1668 @@
+{
+  "base": "/workspace/forgis-hackathon-ur3e/config/sim_layout.json",
+  "episodes_per_scenario": 10,
+  "scenarios": [
+    {
+      "id": "S01",
+      "pieces": 5,
+      "mix": "bal",
+      "counts": {
+        "blue": 2,
+        "black": 2,
+        "beige": 1
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "spread",
+      "look": "plain",
+      "defect_level": 0.0,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.5,
+      "seed": 20100,
+      "episodes": 10,
+      "layout": "config/scenarios/S01.json"
+    },
+    {
+      "id": "S02",
+      "pieces": 5,
+      "mix": "dom-blue",
+      "counts": {
+        "blue": 3,
+        "black": 1,
+        "beige": 1
+      },
+      "missing_screw": {
+        "blue": 1,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "natural",
+      "look": "default",
+      "defect_level": 0.2,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 20200,
+      "episodes": 10,
+      "layout": "config/scenarios/S02.json"
+    },
+    {
+      "id": "S03",
+      "pieces": 5,
+      "mix": "dom-black",
+      "counts": {
+        "blue": 1,
+        "black": 3,
+        "beige": 1
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 2,
+        "beige": 0
+      },
+      "pile": "stacked",
+      "look": "dim",
+      "defect_level": 0.4,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 20300,
+      "episodes": 10,
+      "layout": "config/scenarios/S03.json"
+    },
+    {
+      "id": "S04",
+      "pieces": 5,
+      "mix": "dom-beige",
+      "counts": {
+        "blue": 1,
+        "black": 1,
+        "beige": 3
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "clustered",
+      "look": "bright-busy",
+      "defect_level": 0.0,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 20400,
+      "episodes": 10,
+      "layout": "config/scenarios/S04.json"
+    },
+    {
+      "id": "S05",
+      "pieces": 5,
+      "mix": "rare-blue",
+      "counts": {
+        "blue": 1,
+        "black": 2,
+        "beige": 2
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 1,
+        "beige": 0
+      },
+      "pile": "spread",
+      "look": "default",
+      "defect_level": 0.2,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 20500,
+      "episodes": 10,
+      "layout": "config/scenarios/S05.json"
+    },
+    {
+      "id": "S06",
+      "pieces": 5,
+      "mix": "rare-black",
+      "counts": {
+        "blue": 2,
+        "black": 1,
+        "beige": 2
+      },
+      "missing_screw": {
+        "blue": 1,
+        "black": 0,
+        "beige": 1
+      },
+      "pile": "natural",
+      "look": "dim",
+      "defect_level": 0.4,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 20600,
+      "episodes": 10,
+      "layout": "config/scenarios/S06.json"
+    },
+    {
+      "id": "S07",
+      "pieces": 5,
+      "mix": "rare-beige",
+      "counts": {
+        "blue": 2,
+        "black": 2,
+        "beige": 1
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "stacked",
+      "look": "bright-busy",
+      "defect_level": 0.0,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 20700,
+      "episodes": 10,
+      "layout": "config/scenarios/S07.json"
+    },
+    {
+      "id": "S08",
+      "pieces": 5,
+      "mix": "pair-blue+black",
+      "counts": {
+        "blue": 2,
+        "black": 3,
+        "beige": 0
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 1,
+        "beige": 0
+      },
+      "pile": "clustered",
+      "look": "plain",
+      "defect_level": 0.2,
+      "jitter": "wide",
+      "colors": [
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.5,
+      "seed": 20800,
+      "episodes": 10,
+      "layout": "config/scenarios/S08.json"
+    },
+    {
+      "id": "S09",
+      "pieces": 5,
+      "mix": "pair-black+beige",
+      "counts": {
+        "blue": 0,
+        "black": 3,
+        "beige": 2
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 2,
+        "beige": 0
+      },
+      "pile": "spread",
+      "look": "dim",
+      "defect_level": 0.4,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 20900,
+      "episodes": 10,
+      "layout": "config/scenarios/S09.json"
+    },
+    {
+      "id": "S10",
+      "pieces": 5,
+      "mix": "pair-blue+beige",
+      "counts": {
+        "blue": 2,
+        "black": 0,
+        "beige": 3
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "natural",
+      "look": "bright-busy",
+      "defect_level": 0.0,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 21000,
+      "episodes": 10,
+      "layout": "config/scenarios/S10.json"
+    },
+    {
+      "id": "S11",
+      "pieces": 6,
+      "mix": "bal",
+      "counts": {
+        "blue": 2,
+        "black": 2,
+        "beige": 2
+      },
+      "missing_screw": {
+        "blue": 1,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "natural",
+      "look": "bright-busy",
+      "defect_level": 0.2,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 21100,
+      "episodes": 10,
+      "layout": "config/scenarios/S11.json"
+    },
+    {
+      "id": "S12",
+      "pieces": 6,
+      "mix": "dom-blue",
+      "counts": {
+        "blue": 4,
+        "black": 1,
+        "beige": 1
+      },
+      "missing_screw": {
+        "blue": 2,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "stacked",
+      "look": "plain",
+      "defect_level": 0.4,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.5,
+      "seed": 21200,
+      "episodes": 10,
+      "layout": "config/scenarios/S12.json"
+    },
+    {
+      "id": "S13",
+      "pieces": 6,
+      "mix": "dom-black",
+      "counts": {
+        "blue": 1,
+        "black": 4,
+        "beige": 1
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "clustered",
+      "look": "default",
+      "defect_level": 0.0,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 21300,
+      "episodes": 10,
+      "layout": "config/scenarios/S13.json"
+    },
+    {
+      "id": "S14",
+      "pieces": 6,
+      "mix": "dom-beige",
+      "counts": {
+        "blue": 1,
+        "black": 1,
+        "beige": 4
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 1
+      },
+      "pile": "spread",
+      "look": "dim",
+      "defect_level": 0.2,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 21400,
+      "episodes": 10,
+      "layout": "config/scenarios/S14.json"
+    },
+    {
+      "id": "S15",
+      "pieces": 6,
+      "mix": "rare-blue",
+      "counts": {
+        "blue": 1,
+        "black": 2,
+        "beige": 3
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 1,
+        "beige": 1
+      },
+      "pile": "natural",
+      "look": "plain",
+      "defect_level": 0.4,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.5,
+      "seed": 21500,
+      "episodes": 10,
+      "layout": "config/scenarios/S15.json"
+    },
+    {
+      "id": "S16",
+      "pieces": 6,
+      "mix": "rare-black",
+      "counts": {
+        "blue": 3,
+        "black": 1,
+        "beige": 2
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "stacked",
+      "look": "default",
+      "defect_level": 0.0,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 21600,
+      "episodes": 10,
+      "layout": "config/scenarios/S16.json"
+    },
+    {
+      "id": "S17",
+      "pieces": 6,
+      "mix": "rare-beige",
+      "counts": {
+        "blue": 2,
+        "black": 3,
+        "beige": 1
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 1,
+        "beige": 0
+      },
+      "pile": "clustered",
+      "look": "dim",
+      "defect_level": 0.2,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 21700,
+      "episodes": 10,
+      "layout": "config/scenarios/S17.json"
+    },
+    {
+      "id": "S18",
+      "pieces": 6,
+      "mix": "pair-blue+black",
+      "counts": {
+        "blue": 3,
+        "black": 3,
+        "beige": 0
+      },
+      "missing_screw": {
+        "blue": 1,
+        "black": 1,
+        "beige": 0
+      },
+      "pile": "spread",
+      "look": "bright-busy",
+      "defect_level": 0.4,
+      "jitter": "calibrated",
+      "colors": [
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 21800,
+      "episodes": 10,
+      "layout": "config/scenarios/S18.json"
+    },
+    {
+      "id": "S19",
+      "pieces": 6,
+      "mix": "pair-black+beige",
+      "counts": {
+        "blue": 0,
+        "black": 3,
+        "beige": 3
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "natural",
+      "look": "default",
+      "defect_level": 0.0,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 21900,
+      "episodes": 10,
+      "layout": "config/scenarios/S19.json"
+    },
+    {
+      "id": "S20",
+      "pieces": 6,
+      "mix": "pair-blue+beige",
+      "counts": {
+        "blue": 3,
+        "black": 0,
+        "beige": 3
+      },
+      "missing_screw": {
+        "blue": 1,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "stacked",
+      "look": "dim",
+      "defect_level": 0.2,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 22000,
+      "episodes": 10,
+      "layout": "config/scenarios/S20.json"
+    },
+    {
+      "id": "S21",
+      "pieces": 7,
+      "mix": "bal",
+      "counts": {
+        "blue": 2,
+        "black": 2,
+        "beige": 3
+      },
+      "missing_screw": {
+        "blue": 1,
+        "black": 1,
+        "beige": 1
+      },
+      "pile": "stacked",
+      "look": "dim",
+      "defect_level": 0.4,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 22100,
+      "episodes": 10,
+      "layout": "config/scenarios/S21.json"
+    },
+    {
+      "id": "S22",
+      "pieces": 7,
+      "mix": "dom-blue",
+      "counts": {
+        "blue": 4,
+        "black": 1,
+        "beige": 2
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "clustered",
+      "look": "bright-busy",
+      "defect_level": 0.0,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 22200,
+      "episodes": 10,
+      "layout": "config/scenarios/S22.json"
+    },
+    {
+      "id": "S23",
+      "pieces": 7,
+      "mix": "dom-black",
+      "counts": {
+        "blue": 2,
+        "black": 4,
+        "beige": 1
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 1,
+        "beige": 0
+      },
+      "pile": "spread",
+      "look": "plain",
+      "defect_level": 0.2,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.5,
+      "seed": 22300,
+      "episodes": 10,
+      "layout": "config/scenarios/S23.json"
+    },
+    {
+      "id": "S24",
+      "pieces": 7,
+      "mix": "dom-beige",
+      "counts": {
+        "blue": 1,
+        "black": 2,
+        "beige": 4
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 1,
+        "beige": 2
+      },
+      "pile": "natural",
+      "look": "default",
+      "defect_level": 0.4,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 22400,
+      "episodes": 10,
+      "layout": "config/scenarios/S24.json"
+    },
+    {
+      "id": "S25",
+      "pieces": 7,
+      "mix": "rare-blue",
+      "counts": {
+        "blue": 1,
+        "black": 3,
+        "beige": 3
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "stacked",
+      "look": "bright-busy",
+      "defect_level": 0.0,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 22500,
+      "episodes": 10,
+      "layout": "config/scenarios/S25.json"
+    },
+    {
+      "id": "S26",
+      "pieces": 7,
+      "mix": "rare-black",
+      "counts": {
+        "blue": 3,
+        "black": 1,
+        "beige": 3
+      },
+      "missing_screw": {
+        "blue": 1,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "clustered",
+      "look": "plain",
+      "defect_level": 0.2,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.5,
+      "seed": 22600,
+      "episodes": 10,
+      "layout": "config/scenarios/S26.json"
+    },
+    {
+      "id": "S27",
+      "pieces": 7,
+      "mix": "rare-beige",
+      "counts": {
+        "blue": 3,
+        "black": 3,
+        "beige": 1
+      },
+      "missing_screw": {
+        "blue": 2,
+        "black": 1,
+        "beige": 0
+      },
+      "pile": "spread",
+      "look": "default",
+      "defect_level": 0.4,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 22700,
+      "episodes": 10,
+      "layout": "config/scenarios/S27.json"
+    },
+    {
+      "id": "S28",
+      "pieces": 7,
+      "mix": "pair-blue+black",
+      "counts": {
+        "blue": 3,
+        "black": 4,
+        "beige": 0
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "natural",
+      "look": "dim",
+      "defect_level": 0.0,
+      "jitter": "wide",
+      "colors": [
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 22800,
+      "episodes": 10,
+      "layout": "config/scenarios/S28.json"
+    },
+    {
+      "id": "S29",
+      "pieces": 7,
+      "mix": "pair-black+beige",
+      "counts": {
+        "blue": 0,
+        "black": 4,
+        "beige": 3
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 1,
+        "beige": 0
+      },
+      "pile": "stacked",
+      "look": "plain",
+      "defect_level": 0.2,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black"
+      ],
+      "clean_fraction": 0.5,
+      "seed": 22900,
+      "episodes": 10,
+      "layout": "config/scenarios/S29.json"
+    },
+    {
+      "id": "S30",
+      "pieces": 7,
+      "mix": "pair-blue+beige",
+      "counts": {
+        "blue": 3,
+        "black": 0,
+        "beige": 4
+      },
+      "missing_screw": {
+        "blue": 1,
+        "black": 0,
+        "beige": 2
+      },
+      "pile": "clustered",
+      "look": "default",
+      "defect_level": 0.4,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "blue"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 23000,
+      "episodes": 10,
+      "layout": "config/scenarios/S30.json"
+    },
+    {
+      "id": "S31",
+      "pieces": 8,
+      "mix": "bal",
+      "counts": {
+        "blue": 3,
+        "black": 3,
+        "beige": 2
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "clustered",
+      "look": "default",
+      "defect_level": 0.0,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 23100,
+      "episodes": 10,
+      "layout": "config/scenarios/S31.json"
+    },
+    {
+      "id": "S32",
+      "pieces": 8,
+      "mix": "dom-blue",
+      "counts": {
+        "blue": 5,
+        "black": 2,
+        "beige": 1
+      },
+      "missing_screw": {
+        "blue": 2,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "spread",
+      "look": "dim",
+      "defect_level": 0.2,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 23200,
+      "episodes": 10,
+      "layout": "config/scenarios/S32.json"
+    },
+    {
+      "id": "S33",
+      "pieces": 8,
+      "mix": "dom-black",
+      "counts": {
+        "blue": 1,
+        "black": 5,
+        "beige": 2
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 3,
+        "beige": 0
+      },
+      "pile": "natural",
+      "look": "bright-busy",
+      "defect_level": 0.4,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 23300,
+      "episodes": 10,
+      "layout": "config/scenarios/S33.json"
+    },
+    {
+      "id": "S34",
+      "pieces": 8,
+      "mix": "dom-beige",
+      "counts": {
+        "blue": 2,
+        "black": 1,
+        "beige": 5
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "stacked",
+      "look": "plain",
+      "defect_level": 0.0,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.5,
+      "seed": 23400,
+      "episodes": 10,
+      "layout": "config/scenarios/S34.json"
+    },
+    {
+      "id": "S35",
+      "pieces": 8,
+      "mix": "rare-blue",
+      "counts": {
+        "blue": 1,
+        "black": 3,
+        "beige": 4
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 1,
+        "beige": 1
+      },
+      "pile": "clustered",
+      "look": "dim",
+      "defect_level": 0.2,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 23500,
+      "episodes": 10,
+      "layout": "config/scenarios/S35.json"
+    },
+    {
+      "id": "S36",
+      "pieces": 8,
+      "mix": "rare-black",
+      "counts": {
+        "blue": 4,
+        "black": 1,
+        "beige": 3
+      },
+      "missing_screw": {
+        "blue": 2,
+        "black": 0,
+        "beige": 1
+      },
+      "pile": "spread",
+      "look": "bright-busy",
+      "defect_level": 0.4,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 23600,
+      "episodes": 10,
+      "layout": "config/scenarios/S36.json"
+    },
+    {
+      "id": "S37",
+      "pieces": 8,
+      "mix": "rare-beige",
+      "counts": {
+        "blue": 3,
+        "black": 4,
+        "beige": 1
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "natural",
+      "look": "plain",
+      "defect_level": 0.0,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.5,
+      "seed": 23700,
+      "episodes": 10,
+      "layout": "config/scenarios/S37.json"
+    },
+    {
+      "id": "S38",
+      "pieces": 8,
+      "mix": "pair-blue+black",
+      "counts": {
+        "blue": 4,
+        "black": 4,
+        "beige": 0
+      },
+      "missing_screw": {
+        "blue": 1,
+        "black": 1,
+        "beige": 0
+      },
+      "pile": "stacked",
+      "look": "default",
+      "defect_level": 0.2,
+      "jitter": "calibrated",
+      "colors": [
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 23800,
+      "episodes": 10,
+      "layout": "config/scenarios/S38.json"
+    },
+    {
+      "id": "S39",
+      "pieces": 8,
+      "mix": "pair-black+beige",
+      "counts": {
+        "blue": 0,
+        "black": 4,
+        "beige": 4
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 2,
+        "beige": 1
+      },
+      "pile": "clustered",
+      "look": "bright-busy",
+      "defect_level": 0.4,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 23900,
+      "episodes": 10,
+      "layout": "config/scenarios/S39.json"
+    },
+    {
+      "id": "S40",
+      "pieces": 8,
+      "mix": "pair-blue+beige",
+      "counts": {
+        "blue": 4,
+        "black": 0,
+        "beige": 4
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "spread",
+      "look": "plain",
+      "defect_level": 0.0,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "blue"
+      ],
+      "clean_fraction": 0.5,
+      "seed": 24000,
+      "episodes": 10,
+      "layout": "config/scenarios/S40.json"
+    },
+    {
+      "id": "S41",
+      "pieces": 9,
+      "mix": "bal",
+      "counts": {
+        "blue": 3,
+        "black": 3,
+        "beige": 3
+      },
+      "missing_screw": {
+        "blue": 1,
+        "black": 1,
+        "beige": 0
+      },
+      "pile": "spread",
+      "look": "plain",
+      "defect_level": 0.2,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.5,
+      "seed": 24100,
+      "episodes": 10,
+      "layout": "config/scenarios/S41.json"
+    },
+    {
+      "id": "S42",
+      "pieces": 9,
+      "mix": "dom-blue",
+      "counts": {
+        "blue": 5,
+        "black": 2,
+        "beige": 2
+      },
+      "missing_screw": {
+        "blue": 4,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "natural",
+      "look": "default",
+      "defect_level": 0.4,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 24200,
+      "episodes": 10,
+      "layout": "config/scenarios/S42.json"
+    },
+    {
+      "id": "S43",
+      "pieces": 9,
+      "mix": "dom-black",
+      "counts": {
+        "blue": 2,
+        "black": 5,
+        "beige": 2
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "stacked",
+      "look": "dim",
+      "defect_level": 0.0,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 24300,
+      "episodes": 10,
+      "layout": "config/scenarios/S43.json"
+    },
+    {
+      "id": "S44",
+      "pieces": 9,
+      "mix": "dom-beige",
+      "counts": {
+        "blue": 2,
+        "black": 2,
+        "beige": 5
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 2
+      },
+      "pile": "clustered",
+      "look": "bright-busy",
+      "defect_level": 0.2,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 24400,
+      "episodes": 10,
+      "layout": "config/scenarios/S44.json"
+    },
+    {
+      "id": "S45",
+      "pieces": 9,
+      "mix": "rare-blue",
+      "counts": {
+        "blue": 1,
+        "black": 4,
+        "beige": 4
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 2,
+        "beige": 2
+      },
+      "pile": "spread",
+      "look": "default",
+      "defect_level": 0.4,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 24500,
+      "episodes": 10,
+      "layout": "config/scenarios/S45.json"
+    },
+    {
+      "id": "S46",
+      "pieces": 9,
+      "mix": "rare-black",
+      "counts": {
+        "blue": 4,
+        "black": 1,
+        "beige": 4
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "natural",
+      "look": "dim",
+      "defect_level": 0.0,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 24600,
+      "episodes": 10,
+      "layout": "config/scenarios/S46.json"
+    },
+    {
+      "id": "S47",
+      "pieces": 9,
+      "mix": "rare-beige",
+      "counts": {
+        "blue": 4,
+        "black": 4,
+        "beige": 1
+      },
+      "missing_screw": {
+        "blue": 1,
+        "black": 1,
+        "beige": 0
+      },
+      "pile": "stacked",
+      "look": "bright-busy",
+      "defect_level": 0.2,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 24700,
+      "episodes": 10,
+      "layout": "config/scenarios/S47.json"
+    },
+    {
+      "id": "S48",
+      "pieces": 9,
+      "mix": "pair-blue+black",
+      "counts": {
+        "blue": 4,
+        "black": 5,
+        "beige": 0
+      },
+      "missing_screw": {
+        "blue": 2,
+        "black": 2,
+        "beige": 0
+      },
+      "pile": "clustered",
+      "look": "plain",
+      "defect_level": 0.4,
+      "jitter": "wide",
+      "colors": [
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.5,
+      "seed": 24800,
+      "episodes": 10,
+      "layout": "config/scenarios/S48.json"
+    },
+    {
+      "id": "S49",
+      "pieces": 9,
+      "mix": "pair-black+beige",
+      "counts": {
+        "blue": 0,
+        "black": 5,
+        "beige": 4
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "spread",
+      "look": "dim",
+      "defect_level": 0.0,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 24900,
+      "episodes": 10,
+      "layout": "config/scenarios/S49.json"
+    },
+    {
+      "id": "S50",
+      "pieces": 9,
+      "mix": "pair-blue+beige",
+      "counts": {
+        "blue": 4,
+        "black": 0,
+        "beige": 5
+      },
+      "missing_screw": {
+        "blue": 1,
+        "black": 0,
+        "beige": 1
+      },
+      "pile": "natural",
+      "look": "bright-busy",
+      "defect_level": 0.2,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 25000,
+      "episodes": 10,
+      "layout": "config/scenarios/S50.json"
+    },
+    {
+      "id": "S51",
+      "pieces": 10,
+      "mix": "bal",
+      "counts": {
+        "blue": 3,
+        "black": 3,
+        "beige": 4
+      },
+      "missing_screw": {
+        "blue": 1,
+        "black": 1,
+        "beige": 2
+      },
+      "pile": "natural",
+      "look": "bright-busy",
+      "defect_level": 0.4,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 25100,
+      "episodes": 10,
+      "layout": "config/scenarios/S51.json"
+    },
+    {
+      "id": "S52",
+      "pieces": 10,
+      "mix": "dom-blue",
+      "counts": {
+        "blue": 6,
+        "black": 2,
+        "beige": 2
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "stacked",
+      "look": "plain",
+      "defect_level": 0.0,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.5,
+      "seed": 25200,
+      "episodes": 10,
+      "layout": "config/scenarios/S52.json"
+    },
+    {
+      "id": "S53",
+      "pieces": 10,
+      "mix": "dom-black",
+      "counts": {
+        "blue": 2,
+        "black": 6,
+        "beige": 2
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 2,
+        "beige": 0
+      },
+      "pile": "clustered",
+      "look": "default",
+      "defect_level": 0.2,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 25300,
+      "episodes": 10,
+      "layout": "config/scenarios/S53.json"
+    },
+    {
+      "id": "S54",
+      "pieces": 10,
+      "mix": "dom-beige",
+      "counts": {
+        "blue": 2,
+        "black": 2,
+        "beige": 6
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 4
+      },
+      "pile": "spread",
+      "look": "dim",
+      "defect_level": 0.4,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 25400,
+      "episodes": 10,
+      "layout": "config/scenarios/S54.json"
+    },
+    {
+      "id": "S55",
+      "pieces": 10,
+      "mix": "rare-blue",
+      "counts": {
+        "blue": 1,
+        "black": 4,
+        "beige": 5
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "natural",
+      "look": "plain",
+      "defect_level": 0.0,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.5,
+      "seed": 25500,
+      "episodes": 10,
+      "layout": "config/scenarios/S55.json"
+    },
+    {
+      "id": "S56",
+      "pieces": 10,
+      "mix": "rare-black",
+      "counts": {
+        "blue": 5,
+        "black": 1,
+        "beige": 4
+      },
+      "missing_screw": {
+        "blue": 2,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "stacked",
+      "look": "default",
+      "defect_level": 0.2,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 25600,
+      "episodes": 10,
+      "layout": "config/scenarios/S56.json"
+    },
+    {
+      "id": "S57",
+      "pieces": 10,
+      "mix": "rare-beige",
+      "counts": {
+        "blue": 4,
+        "black": 5,
+        "beige": 1
+      },
+      "missing_screw": {
+        "blue": 2,
+        "black": 2,
+        "beige": 0
+      },
+      "pile": "clustered",
+      "look": "dim",
+      "defect_level": 0.4,
+      "jitter": "calibrated",
+      "colors": [
+        "beige",
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 25700,
+      "episodes": 10,
+      "layout": "config/scenarios/S57.json"
+    },
+    {
+      "id": "S58",
+      "pieces": 10,
+      "mix": "pair-blue+black",
+      "counts": {
+        "blue": 5,
+        "black": 5,
+        "beige": 0
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 0,
+        "beige": 0
+      },
+      "pile": "spread",
+      "look": "bright-busy",
+      "defect_level": 0.0,
+      "jitter": "calibrated",
+      "colors": [
+        "black",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 25800,
+      "episodes": 10,
+      "layout": "config/scenarios/S58.json"
+    },
+    {
+      "id": "S59",
+      "pieces": 10,
+      "mix": "pair-black+beige",
+      "counts": {
+        "blue": 0,
+        "black": 5,
+        "beige": 5
+      },
+      "missing_screw": {
+        "blue": 0,
+        "black": 1,
+        "beige": 1
+      },
+      "pile": "natural",
+      "look": "default",
+      "defect_level": 0.2,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "black"
+      ],
+      "clean_fraction": 0.2,
+      "seed": 25900,
+      "episodes": 10,
+      "layout": "config/scenarios/S59.json"
+    },
+    {
+      "id": "S60",
+      "pieces": 10,
+      "mix": "pair-blue+beige",
+      "counts": {
+        "blue": 5,
+        "black": 0,
+        "beige": 5
+      },
+      "missing_screw": {
+        "blue": 2,
+        "black": 0,
+        "beige": 2
+      },
+      "pile": "stacked",
+      "look": "dim",
+      "defect_level": 0.4,
+      "jitter": "wide",
+      "colors": [
+        "beige",
+        "blue"
+      ],
+      "clean_fraction": 0.0,
+      "seed": 26000,
+      "episodes": 10,
+      "layout": "config/scenarios/S60.json"
+    }
+  ]
+}

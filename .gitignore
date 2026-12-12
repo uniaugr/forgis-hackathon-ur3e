@@ -226,8 +226,25 @@ __marimo__/
 Challenge_3_Switchgear_kitting/
 Challenge_3_Switchgear_kitting-*.zip
 CLAUDE.local.md
+assets/
+*.stl
+*.step
+*.stp
+*.usd
+*.usda
+*.usdc
 
-# Local camera captures
+# Our additions
+# the organisers' cell_api examples, fetched by scripts/fetch_examples.sh
+examples/
+# camera images and other local captures
 captures/
 *.jpg
-
+# exported LeRobot datasets, sim rollouts, and model checkpoints
+datasets/
+sim_rollouts/
+sim_data/
+sim_pilot_*/
+sim_prof/
+sim_rollouts_v*/
+checkpoints/
