@@ -54,6 +54,20 @@
     "lift_target": [0.26, -0.22, 0.21],
     "max_reach_r": 0.48
   },
+  "textures_dir": "/workspace/assets/textures",
+  "lighting": {
+    "hdri_path": "/isaac-sim/extscache/omni.kit.widget.material_preview-1.1.4+107.3/data/photo_studio_01_4k.hdr",
+    "dome_intensity_range": [700.0, 1050.0],
+    "dome_intensity_fixed": 850.0,
+    "rect_intensity_range": [1800.0, 3600.0],
+    "rect_intensity_fixed": 2600.0,
+    "distant_intensity_range": [300.0, 650.0],
+    "distant_intensity_fixed": 450.0
+  },
+  "clutter": {
+    "enabled": true,
+    "num_props": 6
+  },
   "cam_overhead": {
     "pos": [0.529, -0.279, 0.765],
     "target": [0.319, -0.252, 0.0],
@@ -70,7 +84,9 @@
     "tilt_deg": 14.5,
     "width": 640,
     "height": 360,
-    "focal_length": 9.5,
-    "horizontal_aperture": 20.955
+    "focal_length": 7.9,
+    "horizontal_aperture": 20.955,
+    "barrel_k1": 0.26,
+    "barrel_k1_jitter": 0.05
   }
 }

@@ -2,6 +2,12 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
+## 2026-12-12: Sim-to-real visual alignment (distortion, HDRI glare, textures, clutter) (Joseph)
+- Upgraded `scripts/convert_cad_blocks.py` housings to lower-roughness polyamide with clearcoat (`0.25`) and sharper metallic shaders on clamps/screws/busbars.
+- Added radial barrel distortion (`cv2.remap`, `barrel_k1=0.26 ± 0.05` at `7.9 mm` wide FoV) on `cam_wrist` in `config/sim_layout.json` and `scripts/sim_ur3_kitting.py` to match real `cam1` optics.
+- Added studio HDRI dome (`photo_studio_01_4k.hdr`) + 2 jittered overhead `RectLight` panels, procedural scuffed-acrylic & polypropylene crate textures (`/workspace/assets/textures/`), block/bin roughness & albedo DR, persistent black cables, ChArUco/Forgis cards, and randomized peripheral clutter props.
+- Re-verified `--pose-check` and ran 3-episode smoke test (`ik_err` `0.31-0.46 mm`), validated `datasets/sim_smoke_v3` (`216 frames`, `3 tasks`, `0 warning(s)`).
+
 ## 2026-12-12: Stage 3 Qwen3.8-27B defect & color inspection service (Joseph)
 - Built `scripts/defect_inspector_server.py` (stdlib HTTP wrapper around `llama-server` with strict JSON schema,
   automatic reference-image lookup from `refs/`, and `kit`/`reject`/`return_to_source` routing),

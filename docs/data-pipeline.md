@@ -54,14 +54,14 @@ Inside the Brev `vscode` container (`/workspace/isaaclab` + `/workspace/forgis-h
      --pose-check --cam2-full-sensor --out /tmp/sim_pose_check
    ```
 
-3. **Generate headless episodes at 15 Hz** (calibrated `UR3_1` cell geometry, multi-part Damiao gripper, Euro crate, green/blue bins, Jetson, mast, and 20 CAD blocks):
+3. **Generate headless episodes at 15 Hz** (calibrated `UR3_1` cell geometry, HDRI + ceiling `RectLight` specular glare, procedural tabletop/crate scuff textures cached in `/workspace/assets/textures/`, `cam_wrist` radial barrel distortion, cables/ChArUco/randomized clutter, multi-part Damiao gripper, and 20 CAD blocks):
    ```bash
    cd /workspace/isaaclab
    uv run isaaclab -p /workspace/forgis-hackathon-ur3e/scripts/sim_ur3_kitting.py \
      --num-episodes 100 \
      --out /workspace/forgis-hackathon-ur3e/sim_rollouts
    ```
-   Edit cell/camera coordinates in [config/sim_layout.json](../config/sim_layout.json) or pass `--assets-dir` to override `/workspace/assets/blocks`. To watch the simulation live in the Brev web viewer (`/viewer/`), add `--viz kit --livestream 2`.
+   Edit cell/camera/lighting/distortion settings in [config/sim_layout.json](../config/sim_layout.json) or pass `--assets-dir` to override `/workspace/assets/blocks`. To watch the simulation live in the Brev web viewer (`/viewer/`), add `--viz kit --livestream 2`.
 
 > **Brev `vscode` container note:** The container exports `UV_PROJECT_ENVIRONMENT=/opt/isaaclab-venv` globally. When running `uv sync` in `/workspace/forgis-hackathon-ur3e`, isolate the repo's `.venv`:
 > ```bash

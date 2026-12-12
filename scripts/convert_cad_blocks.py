@@ -38,7 +38,7 @@ MODEL_SPECS = {
             "screws": "DIN_terminal_block_RS_878-7496_screw_M3_x2.stl",
             "busbar": "DIN_terminal_block_RS_878-7496_busbar.stl",
         },
-        "busbar_color": (0.72, 0.68, 0.52),  # tin-brass (linear RGB)
+        "busbar_color": (0.74, 0.70, 0.54),  # tin-brass (linear RGB)
         "mass_kg": 0.009,
     },
     "wtn4": {
@@ -49,16 +49,16 @@ MODEL_SPECS = {
             "screws": "DIN_terminal_block_WTN_4_screw_x2.stl",
             "busbar": "DIN_terminal_block_WTN_4_busbar.stl",
         },
-        "busbar_color": (0.64, 0.24, 0.065),  # copper-brass (linear RGB)
+        "busbar_color": (0.66, 0.25, 0.070),  # copper-brass (linear RGB)
         "mass_kg": 0.0085,
     },
 }
 
 # Linear-space PBR albedos calibrated to match real cam1/cam2 appearance in sRGB
 HOUSING_MATERIALS = {
-    "blue": {"diffuse": (0.015, 0.075, 0.26), "roughness": 0.40, "metallic": 0.02},
-    "black": {"diffuse": (0.011, 0.012, 0.014), "roughness": 0.42, "metallic": 0.03},
-    "beige": {"diffuse": (0.42, 0.36, 0.25), "roughness": 0.46, "metallic": 0.02},
+    "blue": {"diffuse": (0.015, 0.075, 0.26), "roughness": 0.24, "metallic": 0.02},
+    "black": {"diffuse": (0.011, 0.012, 0.014), "roughness": 0.26, "metallic": 0.03},
+    "beige": {"diffuse": (0.42, 0.36, 0.25), "roughness": 0.30, "metallic": 0.02},
 }
 
 VARIANTS = [
@@ -87,6 +87,8 @@ def _create_pbr_material(
     diffuse: tuple[float, float, float],
     roughness: float,
     metallic: float,
+    clearcoat: float = 0.0,
+    clearcoat_roughness: float = 0.2,
 ) -> UsdShade.Material:
     mat = UsdShade.Material.Define(stage, mat_path)
     shader = UsdShade.Shader.Define(stage, f"{mat_path}/Shader")
@@ -96,7 +98,10 @@ def _create_pbr_material(
     )
     shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(float(roughness))
     shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(float(metallic))
-    shader.CreateInput("specularColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.5, 0.5, 0.5))
+    shader.CreateInput("specularColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.55, 0.55, 0.55))
+    if clearcoat > 0.0:
+        shader.CreateInput("clearcoat", Sdf.ValueTypeNames.Float).Set(float(clearcoat))
+        shader.CreateInput("clearcoatRoughness", Sdf.ValueTypeNames.Float).Set(float(clearcoat_roughness))
     mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
     return mat
 
@@ -195,10 +200,12 @@ def build_variant_usd(cad_dir: Path, out_dir: Path, variant: dict) -> dict:
             hspec["diffuse"],
             hspec["roughness"],
             hspec["metallic"],
+            clearcoat=0.25,
+            clearcoat_roughness=0.18,
         ),
-        "clamps": _create_pbr_material(stage, "/Block/looks/clamp_mat", (0.84, 0.85, 0.87), 0.22, 0.90),
-        "screws": _create_pbr_material(stage, "/Block/looks/screw_mat", (0.74, 0.76, 0.80), 0.24, 0.92),
-        "busbar": _create_pbr_material(stage, "/Block/looks/busbar_mat", mspec["busbar_color"], 0.20, 0.92),
+        "clamps": _create_pbr_material(stage, "/Block/looks/clamp_mat", (0.86, 0.87, 0.89), 0.14, 0.95),
+        "screws": _create_pbr_material(stage, "/Block/looks/screw_mat", (0.78, 0.80, 0.84), 0.16, 0.95),
+        "busbar": _create_pbr_material(stage, "/Block/looks/busbar_mat", mspec["busbar_color"], 0.14, 0.96),
     }
 
     phys_mat = UsdShade.Material.Define(stage, "/Block/looks/physics_mat")

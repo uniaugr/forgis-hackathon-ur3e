@@ -251,6 +251,255 @@ def _build_block_cfgs(layout: dict, assets_dir: Path) -> tuple[dict[str, RigidOb
     return rigid_objects, block_meta
 
 
+def _build_barrel_map(width: int, height: int, k1: float) -> tuple[np.ndarray, np.ndarray] | None:
+    """Precompute monotonic inverse-radial barrel remap (zero black borders, k1 > 0 bows edges out)."""
+    if abs(float(k1)) < 1e-6:
+        return None
+    u = np.arange(width, dtype=np.float32)[None, :]
+    v = np.arange(height, dtype=np.float32)[:, None]
+    half_w = 0.5 * float(width)
+    half_h = 0.5 * float(height)
+    x_n = (u - half_w) / half_w
+    y_n = (v - half_h) / half_w
+    r2 = x_n * x_n + y_n * y_n
+    r_max2 = 1.0 + (float(height) / float(width)) ** 2
+    scale = (1.0 + float(k1) * r2) / (1.0 + float(k1) * r_max2)
+    map_x = np.broadcast_to(half_w * (1.0 + x_n * scale), (height, width)).astype(np.float32)
+    map_y = np.broadcast_to(half_h + half_w * (y_n * scale), (height, width)).astype(np.float32)
+    return map_x, map_y
+
+
+def _apply_barrel_distortion(rgb: np.ndarray, barrel_map: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
+    """Apply precomputed radial barrel distortion to uint8 RGB image."""
+    if barrel_map is None:
+        return rgb
+    return cv2.remap(rgb, barrel_map[0], barrel_map[1], interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _ensure_scene_textures(tex_dir: Path) -> dict[str, Path]:
+    """Generate and cache procedural tabletop/crate scuff & printed card textures outside git."""
+    tex_dir.mkdir(parents=True, exist_ok=True)
+    paths = {
+        "table_albedo": tex_dir / "table_scuff_albedo_v1.png",
+        "table_rough": tex_dir / "table_scuff_roughness_v1.png",
+        "crate_albedo": tex_dir / "crate_grain_albedo_v1.png",
+        "crate_rough": tex_dir / "crate_grain_roughness_v1.png",
+        "charuco": tex_dir / "charuco_sheet_v1.png",
+        "forgis": tex_dir / "forgis_card_v1.png",
+    }
+    if all(p.is_file() for p in paths.values()):
+        return paths
+
+    rng = np.random.default_rng(20261212)
+
+    # 1. Scuffed white acrylic tabletop (albedo + blotchy roughness map)
+    sz = 1024
+    base = np.full((sz, sz, 3), [224.0, 221.0, 218.0], dtype=np.float32)  # RGB slight cool white
+    low = cv2.resize(rng.normal(0.0, 7.0, (24, 24, 1)).astype(np.float32), (sz, sz), interpolation=cv2.INTER_CUBIC)
+    mid = cv2.resize(rng.normal(0.0, 4.0, (96, 96, 1)).astype(np.float32), (sz, sz), interpolation=cv2.INTER_LINEAR)
+    fine = rng.normal(0.0, 2.2, (sz, sz, 1)).astype(np.float32)
+    scuff_layer = np.zeros((sz, sz, 3), dtype=np.float32)
+    for _ in range(45):
+        p1 = (int(rng.integers(0, sz)), int(rng.integers(0, sz)))
+        p2 = (int(p1[0] + rng.integers(-180, 180)), int(p1[1] + rng.integers(-180, 180)))
+        cv2.line(scuff_layer, p1, p2, (-12.0, -10.0, -6.0), int(rng.integers(2, 7)))
+    scuff_layer = cv2.GaussianBlur(scuff_layer, (9, 9), 2.5)
+    tbl_rgb = np.clip(base + low[..., None] + mid[..., None] + fine + scuff_layer, 170, 244).astype(np.uint8)
+    cv2.imwrite(str(paths["table_albedo"]), cv2.cvtColor(tbl_rgb, cv2.COLOR_RGB2BGR))
+
+    r_low = cv2.resize(rng.uniform(44, 96, (28, 28)).astype(np.float32), (sz, sz), interpolation=cv2.INTER_CUBIC)
+    r_fine = rng.normal(0.0, 6.0, (sz, sz)).astype(np.float32)
+    tbl_rough = np.clip(r_low + r_fine, 36, 118).astype(np.uint8)
+    cv2.imwrite(str(paths["table_rough"]), tbl_rough)
+
+    # 2. Molded slate-grey Euro crate polypropylene floor
+    csz = 512
+    c_base = np.full((csz, csz, 3), [118.0, 120.0, 125.0], dtype=np.float32)
+    c_low = cv2.resize(rng.normal(0.0, 5.5, (16, 16)).astype(np.float32), (csz, csz), interpolation=cv2.INTER_CUBIC)
+    c_streaks = cv2.resize(rng.normal(0.0, 3.0, (8, 128)).astype(np.float32), (csz, csz), interpolation=cv2.INTER_LINEAR)
+    c_grain = rng.normal(0.0, 2.0, (csz, csz)).astype(np.float32)
+    crate_rgb = np.clip(c_base + (c_low + c_streaks + c_grain)[..., None], 88, 148).astype(np.uint8)
+    cv2.imwrite(str(paths["crate_albedo"]), cv2.cvtColor(crate_rgb, cv2.COLOR_RGB2BGR))
+
+    cr_rough = np.clip(
+        cv2.resize(rng.uniform(62, 108, (20, 20)).astype(np.float32), (csz, csz), interpolation=cv2.INTER_CUBIC)
+        + rng.normal(0.0, 5.0, (csz, csz)).astype(np.float32),
+        52,
+        125,
+    ).astype(np.uint8)
+    cv2.imwrite(str(paths["crate_rough"]), cr_rough)
+
+    # 3. Calibration ChArUco printed sheet
+    ch_w, ch_h = 512, 384
+    ch = np.full((ch_h, ch_w, 3), 240, dtype=np.uint8)
+    rows, cols, sq = 5, 7, 46
+    ox, oy = (ch_w - cols * sq) // 2, (ch_h - rows * sq) // 2
+    for r in range(rows):
+        for c in range(cols):
+            x0, y0 = ox + c * sq, oy + r * sq
+            if (r + c) % 2 == 0:
+                cv2.rectangle(ch, (x0, y0), (x0 + sq, y0 + sq), (26, 28, 30), -1)
+            else:
+                # Subtle ArUco-style inner glyph inside alternating white squares
+                pad = 10
+                cv2.rectangle(ch, (x0 + pad, y0 + pad), (x0 + sq - pad, y0 + sq - pad), (32, 34, 36), -1)
+                for br in range(3):
+                    for bc in range(3):
+                        if int(rng.integers(0, 2)) == 1:
+                            bx0 = x0 + pad + 4 + bc * 6
+                            by0 = y0 + pad + 4 + br * 6
+                            cv2.rectangle(ch, (bx0, by0), (bx0 + 6, by0 + 6), (235, 235, 235), -1)
+    cv2.imwrite(str(paths["charuco"]), cv2.cvtColor(ch, cv2.COLOR_RGB2BGR))
+
+    # 4. Cell placard ("01" Forgis/NVIDIA style)
+    fc = np.full((ch_h, ch_w, 3), 240, dtype=np.uint8)
+    cv2.rectangle(fc, (48, 36), (ch_w - 48, ch_h - 36), (34, 36, 40), -1)
+    tri = np.array([[48, 36], [190, 36], [48, 175]], dtype=np.int32)
+    cv2.fillPoly(fc, [tri], (240, 108, 36))  # RGB orange
+    cv2.putText(fc, "01", (195, 238), cv2.FONT_HERSHEY_SIMPLEX, 4.2, (238, 240, 242), 14, cv2.LINE_AA)
+    cv2.putText(fc, "UR3_1", (180, 310), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (195, 200, 208), 2, cv2.LINE_AA)
+    cv2.imwrite(str(paths["forgis"]), cv2.cvtColor(fc, cv2.COLOR_RGB2BGR))
+
+    return paths
+
+
+def _spawn_textured_quad(
+    stage,
+    prim_path: str,
+    size_xy: tuple[float, float],
+    pos: tuple[float, float, float],
+    yaw_rad: float,
+    albedo_path: Path,
+    roughness_path: Path | None = None,
+    roughness_val: float = 0.35,
+    metallic: float = 0.0,
+    clearcoat: float = 0.0,
+) -> tuple:
+    """Spawn a flat textured quad mesh with explicit UV coordinates and UsdUVTexture shader."""
+    from pxr import Gf, Sdf, UsdGeom, UsdShade
+
+    hx, hy = 0.5 * float(size_xy[0]), 0.5 * float(size_xy[1])
+    mesh = UsdGeom.Mesh.Define(stage, prim_path)
+    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    mesh.CreateOrientationAttr(UsdGeom.Tokens.rightHanded)
+    mesh.CreatePointsAttr([Gf.Vec3f(-hx, -hy, 0.0), Gf.Vec3f(hx, -hy, 0.0), Gf.Vec3f(hx, hy, 0.0), Gf.Vec3f(-hx, hy, 0.0)])
+    mesh.CreateFaceVertexCountsAttr([4])
+    mesh.CreateFaceVertexIndicesAttr([0, 1, 2, 3])
+    mesh.CreateNormalsAttr([Gf.Vec3f(0.0, 0.0, 1.0)] * 4)
+    mesh.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+    mesh.CreateExtentAttr([Gf.Vec3f(-hx, -hy, 0.0), Gf.Vec3f(hx, hy, 0.0)])
+
+    tex_coords = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.varying)
+    tex_coords.Set([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])
+
+    xf = UsdGeom.Xformable(mesh.GetPrim())
+    t_op = xf.AddTranslateOp()
+    rz_op = xf.AddRotateZOp()
+    t_op.Set(Gf.Vec3d(float(pos[0]), float(pos[1]), float(pos[2])))
+    rz_op.Set(math.degrees(float(yaw_rad)))
+
+    mat_path = f"{prim_path}/material"
+    mat = UsdShade.Material.Define(stage, mat_path)
+    shader = UsdShade.Shader.Define(stage, f"{mat_path}/shader")
+    shader.CreateIdAttr("UsdPreviewSurface")
+    shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(float(metallic))
+    shader.CreateInput("specularColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.55, 0.55, 0.55))
+    if clearcoat > 0.0:
+        shader.CreateInput("clearcoat", Sdf.ValueTypeNames.Float).Set(float(clearcoat))
+        shader.CreateInput("clearcoatRoughness", Sdf.ValueTypeNames.Float).Set(0.18)
+    mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+
+    st_input = mat.CreateInput("frame:stPrimvarName", Sdf.ValueTypeNames.Token)
+    st_input.Set("st")
+    st_reader = UsdShade.Shader.Define(stage, f"{mat_path}/st_reader")
+    st_reader.CreateIdAttr("UsdPrimvarReader_float2")
+    st_reader.CreateInput("varname", Sdf.ValueTypeNames.Token).ConnectToSource(st_input)
+
+    diff_tex = UsdShade.Shader.Define(stage, f"{mat_path}/diffuse_texture")
+    diff_tex.CreateIdAttr("UsdUVTexture")
+    diff_tex.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(str(albedo_path))
+    diff_tex.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("sRGB")
+    diff_tex.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(st_reader.ConnectableAPI(), "result")
+    diff_tex.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
+    shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(diff_tex.ConnectableAPI(), "rgb")
+
+    if roughness_path is not None:
+        r_tex = UsdShade.Shader.Define(stage, f"{mat_path}/roughness_texture")
+        r_tex.CreateIdAttr("UsdUVTexture")
+        r_tex.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(str(roughness_path))
+        r_tex.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("raw")
+        r_tex.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(st_reader.ConnectableAPI(), "result")
+        r_tex.CreateOutput("r", Sdf.ValueTypeNames.Float)
+        shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).ConnectToSource(r_tex.ConnectableAPI(), "r")
+    else:
+        shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(float(roughness_val))
+
+    mesh.GetPrim().ApplyAPI(UsdShade.MaterialBindingAPI)
+    UsdShade.MaterialBindingAPI(mesh).Bind(mat)
+    return mesh.GetPrim(), t_op, rz_op
+
+
+def _spawn_tube_cable(
+    stage,
+    prim_path: str,
+    points: list[tuple[float, float, float]],
+    radius: float = 0.0045,
+    color: tuple[float, float, float] = (0.015, 0.016, 0.018),
+    roughness: float = 0.30,
+) -> None:
+    """Author a smooth non-colliding tubular cable mesh swept along a 3D polyline."""
+    from pxr import Gf, Sdf, UsdGeom, UsdShade, Vt
+
+    pts = [np.asarray(p, dtype=np.float64) for p in points]
+    sides = 8
+    verts = []
+    for idx, p in enumerate(pts):
+        if idx == 0:
+            tan = pts[1] - pts[0]
+        elif idx == len(pts) - 1:
+            tan = pts[-1] - pts[-2]
+        else:
+            tan = pts[idx + 1] - pts[idx - 1]
+        tan /= max(np.linalg.norm(tan), 1e-8)
+        ref = np.array([0.0, 0.0, 1.0]) if abs(tan[2]) < 0.9 else np.array([1.0, 0.0, 0.0])
+        u = np.cross(ref, tan)
+        u /= np.linalg.norm(u)
+        v = np.cross(tan, u)
+        for s_i in range(sides):
+            ang = 2.0 * math.pi * s_i / sides
+            offset_p = p + radius * (math.cos(ang) * u + math.sin(ang) * v)
+            verts.append(Gf.Vec3f(float(offset_p[0]), float(offset_p[1]), float(offset_p[2])))
+
+    counts = []
+    indices = []
+    for seg in range(len(pts) - 1):
+        b0 = seg * sides
+        b1 = (seg + 1) * sides
+        for s_i in range(sides):
+            sn = (s_i + 1) % sides
+            counts.append(3)
+            indices.extend([b0 + s_i, b1 + s_i, b1 + sn])
+            counts.append(3)
+            indices.extend([b0 + s_i, b1 + sn, b0 + sn])
+
+    mesh = UsdGeom.Mesh.Define(stage, prim_path)
+    mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+    mesh.CreateOrientationAttr(UsdGeom.Tokens.rightHanded)
+    mesh.CreatePointsAttr(Vt.Vec3fArray(verts))
+    mesh.CreateFaceVertexCountsAttr(Vt.IntArray(counts))
+    mesh.CreateFaceVertexIndicesAttr(Vt.IntArray(indices))
+
+    mat_path = f"{prim_path}/CableMat"
+    mat = UsdShade.Material.Define(stage, mat_path)
+    shader = UsdShade.Shader.Define(stage, f"{mat_path}/Shader")
+    shader.CreateIdAttr("UsdPreviewSurface")
+    shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*color))
+    shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(float(roughness))
+    shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(0.05)
+    mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+    UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(mat)
+
+
 def _spawn_static_cuboid(
     prim_path: str,
     size: tuple[float, float, float],
@@ -305,7 +554,14 @@ def _spawn_bin(prim_prefix: str, spec: dict, with_euro_rim: bool = False) -> Non
         ("wall_ny", (ix, wt, iz), (cx, cy - 0.5 * (iy + wt), z0 + 0.5 * iz), color, True),
     ]
     for suffix, size, pos, col, collide in parts:
-        _spawn_static_cuboid(f"{prim_prefix}/{suffix}", size, pos, col, roughness=0.45, collide=collide)
+        _spawn_static_cuboid(
+            f"{prim_prefix}/{suffix}",
+            size,
+            pos,
+            col,
+            roughness=0.28 if with_euro_rim else 0.22,
+            collide=collide,
+        )
 
     if with_euro_rim:
         rw = float(spec.get("rim_width", 0.016))
@@ -321,7 +577,7 @@ def _spawn_bin(prim_prefix: str, spec: dict, with_euro_rim: bool = False) -> Non
             ("rim_ny", (ix, rw, rh), (cx, cy - 0.5 * (iy + rw), rz)),
         ]
         for suffix, size, pos in rim_parts:
-            _spawn_static_cuboid(f"{prim_prefix}/{suffix}", size, pos, rim_col, roughness=0.44, collide=True)
+            _spawn_static_cuboid(f"{prim_prefix}/{suffix}", size, pos, rim_col, roughness=0.26, collide=True)
 
         # Dark recessed stacking pockets flush along the top lip (matching Euro box)
         slot_z = z0 + iz + 0.0004
@@ -333,41 +589,83 @@ def _spawn_bin(prim_prefix: str, spec: dict, with_euro_rim: bool = False) -> Non
             _spawn_static_cuboid(f"{prim_prefix}/slot_nxwall_{i}", (0.018, 0.007, 0.001), (cx - 0.5 * (ix + rw), sy, slot_z), slot_col, collide=False)
 
 
-def _spawn_cell_environment(layout: dict) -> None:
-    """Spawn white acrylic worktop, mounting bolts, lower pedestal, tan workshop floor, Jetson, and camera mast."""
+def _spawn_cell_environment(stage, layout: dict, textures: dict[str, Path]) -> None:
+    """Spawn white acrylic worktop, textured crate/table overlays, bolts, Jetson, cables, and camera mast."""
     tbl = layout["table"]
     tx, ty, tz = (float(v) for v in tbl["center"])
     sx, sy, sz = (float(v) for v in tbl["size"])
     tcol = tuple(float(c) for c in tbl["color"])
 
     # Primary white acrylic worktop with top surface at tz (0.0 m)
-    _spawn_static_cuboid("/World/Table", (sx, sy, sz), (tx, ty, tz - 0.5 * sz), tcol, roughness=0.55, collide=True)
-    # 4 hex screw heads along the front/edge of the acrylic sheet
+    _spawn_static_cuboid("/World/Table", (sx, sy, sz), (tx, ty, tz - 0.5 * sz), tcol, roughness=0.24, collide=True)
+    # Procedural scuffed acrylic albedo + roughness quad flush on table surface
+    _spawn_textured_quad(
+        stage,
+        "/World/TableSurface",
+        (sx - 0.004, sy - 0.004),
+        (tx, ty, tz + 0.0003),
+        0.0,
+        textures["table_albedo"],
+        roughness_path=textures["table_rough"],
+        clearcoat=0.25,
+    )
+    # Procedural molded polypropylene texture flush on source crate inner floor
+    crate = layout["source_crate"]
+    ccx, ccy, cz0 = (float(v) for v in crate["center"])
+    cix, ciy, _ = (float(v) for v in crate["inner_size"])
+    cft = float(crate["floor_thickness"])
+    _spawn_textured_quad(
+        stage,
+        "/World/Bins/SourceCrate/floor_tex",
+        (cix - 0.002, ciy - 0.002),
+        (ccx, ccy, cz0 + cft + 0.0003),
+        0.0,
+        textures["crate_albedo"],
+        roughness_path=textures["crate_rough"],
+    )
+
+    # 4 metallic hex screw heads along the front/edge of the acrylic sheet
     for i, (bx, by) in enumerate(((0.565, -0.625), (0.565, -0.260), (0.565, 0.115), (0.20, -0.630))):
-        _spawn_static_cylinder(f"/World/TableBolt_{i}", 0.004, 0.002, (bx, by, tz + 0.0008), (0.45, 0.46, 0.48), metallic=0.8)
+        _spawn_static_cylinder(
+            f"/World/TableBolt_{i}", 0.004, 0.002, (bx, by, tz + 0.0008), (0.65, 0.67, 0.70), metallic=0.92, roughness=0.16
+        )
 
     # Lower white table/pedestal extending forward under the camera mast
-    _spawn_static_cuboid("/World/FrontPedestal", (0.42, 0.74, 0.04), (0.80, -0.25, -0.045), (0.82, 0.83, 0.85), roughness=0.55, collide=False)
+    _spawn_static_cuboid("/World/FrontPedestal", (0.42, 0.74, 0.04), (0.80, -0.25, -0.045), (0.82, 0.83, 0.85), roughness=0.28, collide=False)
     # Warm tan workshop floor visible on the margins
-    _spawn_static_cuboid("/World/WorkshopFloor", (4.0, 4.0, 0.04), (0.0, 0.0, -0.82), (0.52, 0.44, 0.34), roughness=0.85, collide=False)
+    _spawn_static_cuboid("/World/WorkshopFloor", (4.0, 4.0, 0.04), (0.0, 0.0, -0.82), (0.52, 0.44, 0.34), roughness=0.80, collide=False)
 
     props = layout.get("props", {})
     if "jetson" in props:
         j_cfg = props["jetson"]
         jx, jy, jz = (float(v) for v in j_cfg["center"])
         j_rot = _yaw_to_xyzw(math.radians(float(j_cfg.get("yaw_deg", 0.0))))
-        _spawn_static_cuboid("/World/Props/JetsonBody", (0.105, 0.105, 0.032), (jx, jy, jz + 0.016), (0.035, 0.038, 0.042), roughness=0.45, metallic=0.20, collide=False, rot=j_rot)
-        _spawn_static_cylinder("/World/Props/JetsonFan", 0.024, 0.004, (jx, jy, jz + 0.033), (0.02, 0.02, 0.025), roughness=0.5, metallic=0.1, collide=False)
-        _spawn_static_cuboid("/World/Props/JetsonPorts", (0.025, 0.070, 0.024), (jx - 0.038, jy + 0.015, jz + 0.018), (0.55, 0.56, 0.60), roughness=0.3, metallic=0.85, collide=False, rot=j_rot)
-        _spawn_static_cuboid("/World/Props/JetsonLED", (0.008, 0.008, 0.006), (jx - 0.040, jy - 0.030, jz + 0.034), (0.08, 0.85, 0.15), roughness=0.2, collide=False, rot=j_rot)
+        _spawn_static_cuboid("/World/Props/JetsonBody", (0.105, 0.105, 0.032), (jx, jy, jz + 0.016), (0.032, 0.034, 0.038), roughness=0.30, metallic=0.35, collide=False, rot=j_rot)
+        _spawn_static_cylinder("/World/Props/JetsonFan", 0.024, 0.004, (jx, jy, jz + 0.033), (0.02, 0.02, 0.024), roughness=0.35, metallic=0.15, collide=False)
+        _spawn_static_cuboid("/World/Props/JetsonPorts", (0.025, 0.070, 0.024), (jx - 0.038, jy + 0.015, jz + 0.018), (0.72, 0.74, 0.78), roughness=0.18, metallic=0.92, collide=False, rot=j_rot)
+        _spawn_static_cuboid("/World/Props/JetsonLED", (0.008, 0.008, 0.006), (jx - 0.040, jy - 0.030, jz + 0.034), (0.08, 0.90, 0.18), roughness=0.20, collide=False, rot=j_rot)
+
+    # Persistent black power/data cables matching cam2_live.jpg
+    _spawn_tube_cable(
+        stage,
+        "/World/Props/CableJetsonToArm",
+        [(0.24, 0.02, 0.016), (0.20, -0.02, 0.014), (0.12, -0.02, 0.018), (0.05, 0.01, 0.04)],
+        radius=0.0045,
+    )
+    _spawn_tube_cable(
+        stage,
+        "/World/Props/CableFrontFloor",
+        [(0.59, -0.34, -0.020), (0.66, -0.44, -0.022), (0.76, -0.43, -0.022), (0.85, -0.48, -0.022)],
+        radius=0.0040,
+    )
 
     if "camera_mast" in props:
         m_cfg = props["camera_mast"]
         mx, my, mz = (float(v) for v in m_cfg["pos"])
         msx, msy, msz = (float(v) for v in m_cfg["size"])
         actual_h = min(msz, 0.66)
-        _spawn_static_cuboid("/World/Props/CameraMast", (msx, msy, actual_h), (mx, my, mz + 0.5 * actual_h), (0.34, 0.36, 0.38), roughness=0.35, metallic=0.7, collide=False)
-        _spawn_static_cuboid("/World/Props/CameraMastGroove", (msx + 0.002, 0.008, actual_h), (mx, my, mz + 0.5 * actual_h), (0.12, 0.13, 0.14), roughness=0.5, collide=False)
+        _spawn_static_cuboid("/World/Props/CameraMast", (msx, msy, actual_h), (mx, my, mz + 0.5 * actual_h), (0.48, 0.50, 0.54), roughness=0.20, metallic=0.85, collide=False)
+        _spawn_static_cuboid("/World/Props/CameraMastGroove", (msx + 0.002, 0.008, actual_h), (mx, my, mz + 0.5 * actual_h), (0.14, 0.15, 0.16), roughness=0.35, collide=False)
 
 
 def _author_tapered_finger_mesh(stage, prim_path: str, is_left: bool) -> None:
@@ -426,8 +724,8 @@ def _author_tapered_finger_mesh(stage, prim_path: str, is_left: bool) -> None:
     shader = UsdShade.Shader.Define(stage, f"{mat_path}/Shader")
     shader.CreateIdAttr("UsdPreviewSurface")
     shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.012, 0.013, 0.016))
-    shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.45)
-    shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(0.08)
+    shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.28)
+    shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(0.10)
     mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
     UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(mat)
 
@@ -440,17 +738,17 @@ def _spawn_visual_gripper(stage, wrist_prim_path: str, wr_cfg: dict) -> tuple:
     UsdGeom.Xform.Define(stage, grp_root)
 
     # Flange adapter + center matte-black body (tool flange is at z=0, tool +Z points toward TCP)
-    _spawn_static_cylinder(f"{grp_root}/collar", 0.032, 0.018, (0.0, 0.0, 0.009), (0.35, 0.36, 0.39), metallic=0.80, roughness=0.30)
-    _spawn_static_cuboid(f"{grp_root}/palm", (0.042, 0.064, 0.064), (0.0, 0.0, 0.052), (0.016, 0.018, 0.022), roughness=0.48, metallic=0.10, collide=False)
+    _spawn_static_cylinder(f"{grp_root}/collar", 0.032, 0.018, (0.0, 0.0, 0.009), (0.42, 0.44, 0.48), metallic=0.92, roughness=0.18)
+    _spawn_static_cuboid(f"{grp_root}/palm", (0.042, 0.064, 0.064), (0.0, 0.0, 0.052), (0.016, 0.018, 0.022), roughness=0.28, metallic=0.12, collide=False)
 
     # Brushed-silver Damiao motor drum on +Y_flange (left in cam_wrist) and aluminum guide block on -Y_flange (right in cam_wrist)
-    _spawn_static_cylinder(f"{grp_root}/motor_drum", 0.026, 0.048, (0.0, 0.032, 0.054), (0.52, 0.54, 0.58), metallic=0.88, roughness=0.26)
-    _spawn_static_cuboid(f"{grp_root}/alu_block", (0.046, 0.030, 0.048), (0.0, -0.028, 0.060), (0.58, 0.60, 0.64), metallic=0.86, roughness=0.25, collide=False)
+    _spawn_static_cylinder(f"{grp_root}/motor_drum", 0.026, 0.048, (0.0, 0.032, 0.054), (0.62, 0.64, 0.68), metallic=0.94, roughness=0.15)
+    _spawn_static_cuboid(f"{grp_root}/alu_block", (0.046, 0.030, 0.048), (0.0, -0.028, 0.060), (0.66, 0.68, 0.72), metallic=0.92, roughness=0.16, collide=False)
 
     # Sleek matte-black L-shaped wrist camera bracket along +X_flange; camera housing sits STRICTLY BEHIND cam_wrist!
     cam_pos = tuple(float(v) for v in wr_cfg["pos"])
-    _spawn_static_cuboid(f"{grp_root}/cam_arm", (0.072, 0.026, 0.012), (0.054, 0.0, -0.002), (0.018, 0.019, 0.022), roughness=0.50, metallic=0.05, collide=False)
-    _spawn_static_cuboid(f"{grp_root}/cam_head", (0.026, 0.038, 0.018), (cam_pos[0], 0.0, cam_pos[2] - 0.016), (0.015, 0.016, 0.019), roughness=0.45, metallic=0.10, collide=False)
+    _spawn_static_cuboid(f"{grp_root}/cam_arm", (0.072, 0.026, 0.012), (0.054, 0.0, -0.002), (0.018, 0.019, 0.022), roughness=0.32, metallic=0.08, collide=False)
+    _spawn_static_cuboid(f"{grp_root}/cam_head", (0.026, 0.038, 0.018), (cam_pos[0], 0.0, cam_pos[2] - 0.016), (0.015, 0.016, 0.019), roughness=0.30, metallic=0.12, collide=False)
 
     # Articulated tapered fingers translating along +-Y_flange
     left_xf = UsdGeom.Xform.Define(stage, f"{grp_root}/finger_left")
@@ -475,19 +773,290 @@ def _set_gripper_visual(left_op, right_op, grip_norm: float) -> None:
     right_op.Set(Gf.Vec3d(0.0, -half_gap, 0.0))
 
 
-def _randomize_lighting(stage, rng: np.random.Generator, fixed: bool = False) -> None:
+def _spawn_overhead_rect_lights(stage, layout: dict) -> list[dict]:
+    """Spawn overhead ceiling RectLight panels for realistic metallic glare and acrylic hotspots."""
+    from pxr import Gf, UsdGeom, UsdLux
+
+    lcfg = layout.get("lighting", {})
+    fixed_int = float(lcfg.get("rect_intensity_fixed", 2600.0))
+    specs = [
+        ("/World/CeilingLight_0", (0.25, -0.05, 1.55), (0.90, 0.35)),
+        ("/World/CeilingLight_1", (0.35, -0.50, 1.65), (0.85, 0.35)),
+    ]
+    handles = []
+    for path, base_pos, (w, h) in specs:
+        rect = UsdLux.RectLight.Define(stage, path)
+        rect.CreateWidthAttr(w)
+        rect.CreateHeightAttr(h)
+        rect.CreateIntensityAttr(fixed_int)
+        rect.CreateColorAttr(Gf.Vec3f(1.0, 0.99, 0.97))
+        xf = UsdGeom.Xformable(rect.GetPrim())
+        t_op = xf.AddTranslateOp()
+        rz_op = xf.AddRotateZOp()
+        t_op.Set(Gf.Vec3d(*base_pos))
+        rz_op.Set(0.0)
+        handles.append({"prim": rect.GetPrim(), "t_op": t_op, "rz_op": rz_op, "base_pos": base_pos})
+    return handles
+
+
+def _spawn_clutter_props(stage, layout: dict, textures: dict[str, Path]) -> dict:
+    """Spawn tabletop printed cards and mutable non-colliding peripheral clutter meshes."""
+    from pxr import Gf, Sdf, UsdGeom, UsdShade
+
+    ch_prim, ch_t, ch_rz = _spawn_textured_quad(
+        stage,
+        "/World/Clutter/CharucoCard",
+        (0.18, 0.24),
+        (-0.08, -0.22, 0.0006),
+        0.0,
+        textures["charuco"],
+        roughness_val=0.42,
+    )
+    fg_prim, fg_t, fg_rz = _spawn_textured_quad(
+        stage,
+        "/World/Clutter/ForgisCard",
+        (0.16, 0.22),
+        (-0.08, -0.51, 0.0006),
+        math.radians(-28.0),
+        textures["forgis"],
+        roughness_val=0.40,
+    )
+
+    num_props = int(layout.get("clutter", {}).get("num_props", 6))
+    props = []
+    for i in range(num_props):
+        path = f"/World/Clutter/prop_{i}"
+        xf = UsdGeom.Xform.Define(stage, path)
+        t_op = xf.AddTranslateOp()
+        rz_op = xf.AddRotateZOp()
+        s_op = xf.AddScaleOp()
+        if i % 2 == 0:
+            geom = UsdGeom.Cube.Define(stage, f"{path}/shape")
+            geom.CreateSizeAttr(1.0)
+        else:
+            geom = UsdGeom.Cylinder.Define(stage, f"{path}/shape")
+            geom.CreateRadiusAttr(0.5)
+            geom.CreateHeightAttr(1.0)
+        mat = UsdShade.Material.Define(stage, f"{path}/Mat")
+        shader = UsdShade.Shader.Define(stage, f"{path}/Mat/Shader")
+        shader.CreateIdAttr("UsdPreviewSurface")
+        diff_in = shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f)
+        diff_in.Set(Gf.Vec3f(0.25, 0.15, 0.30))
+        rough_in = shader.CreateInput("roughness", Sdf.ValueTypeNames.Float)
+        rough_in.Set(0.45)
+        shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(0.05)
+        mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+        geom.GetPrim().ApplyAPI(UsdShade.MaterialBindingAPI)
+        UsdShade.MaterialBindingAPI(geom.GetPrim()).Bind(mat)
+        props.append(
+            {
+                "prim": xf.GetPrim(),
+                "t_op": t_op,
+                "rz_op": rz_op,
+                "s_op": s_op,
+                "diff_in": diff_in,
+                "rough_in": rough_in,
+            }
+        )
+
+    return {
+        "charuco": (ch_prim, ch_t, ch_rz),
+        "forgis": (fg_prim, fg_t, fg_rz),
+        "props": props,
+    }
+
+
+def _set_clutter_visibility(prim, visible: bool) -> None:
+    from pxr import UsdGeom
+
+    UsdGeom.Imageable(prim).GetVisibilityAttr().Set(UsdGeom.Tokens.inherited if visible else UsdGeom.Tokens.invisible)
+
+
+def _randomize_clutter(stage, rng: np.random.Generator, layout: dict, clutter: dict, fixed: bool = False) -> None:
+    """Place tabletop cards and peripheral distractors safely outside the UR3 + crate + bin zone."""
+    from pxr import Gf
+
+    ch_prim, ch_t, ch_rz = clutter["charuco"]
+    fg_prim, fg_t, fg_rz = clutter["forgis"]
+    enabled = bool(layout.get("clutter", {}).get("enabled", True))
+
+    if fixed or not enabled:
+        ch_t.Set(Gf.Vec3d(-0.08, -0.22, 0.0006))
+        ch_rz.Set(0.0)
+        _set_clutter_visibility(ch_prim, True)
+        fg_t.Set(Gf.Vec3d(-0.08, -0.51, 0.0006))
+        fg_rz.Set(-28.0)
+        _set_clutter_visibility(fg_prim, False)
+        fixed_specs = [
+            (True, (-0.08, -0.74, -0.02), 18.0, (0.20, 0.16, 0.09), (0.38, 0.04, 0.36)),
+            (True, (0.72, -0.72, -0.35), -15.0, (0.14, 0.12, 0.08), (0.48, 0.16, 0.03)),
+        ]
+        for idx, p in enumerate(clutter["props"]):
+            if idx < len(fixed_specs):
+                vis, pos, rz, sc, col = fixed_specs[idx]
+                p["t_op"].Set(Gf.Vec3d(*pos))
+                p["rz_op"].Set(rz)
+                p["s_op"].Set(Gf.Vec3f(*sc))
+                p["diff_in"].Set(Gf.Vec3f(*col))
+                _set_clutter_visibility(p["prim"], vis)
+            else:
+                _set_clutter_visibility(p["prim"], False)
+        return
+
+    _set_clutter_visibility(ch_prim, bool(rng.random() < 0.75))
+    ch_t.Set(Gf.Vec3d(float(rng.uniform(-0.12, -0.04)), float(rng.uniform(-0.29, -0.17)), 0.0006))
+    ch_rz.Set(float(rng.uniform(-20.0, 20.0)))
+
+    _set_clutter_visibility(fg_prim, bool(rng.random() < 0.70))
+    fg_t.Set(Gf.Vec3d(float(rng.uniform(-0.12, 0.05)), float(rng.uniform(-0.55, -0.47)), 0.0006))
+    fg_rz.Set(float(rng.uniform(-55.0, 15.0)))
+
+    # 3 peripheral distractor zones strictly clear of the crate/bins/UR3 workspace
+    palette = [
+        (0.38, 0.05, 0.36),  # jacket magenta
+        (0.50, 0.16, 0.03),  # tool orange
+        (0.06, 0.07, 0.08),  # matte black box/spool
+        (0.28, 0.26, 0.22),  # cardboard beige
+        (0.04, 0.16, 0.34),  # dark navy
+        (0.10, 0.28, 0.12),  # workshop green
+    ]
+    for idx, p in enumerate(clutter["props"]):
+        vis = bool(rng.random() < 0.65)
+        _set_clutter_visibility(p["prim"], vis)
+        if not vis:
+            continue
+        zone = int(rng.integers(0, 3))
+        if zone == 0:  # left floor margin beyond acrylic edge
+            sx, sy, sz = float(rng.uniform(0.06, 0.18)), float(rng.uniform(0.06, 0.16)), float(rng.uniform(0.03, 0.09))
+            px, py, pz = float(rng.uniform(-0.10, 0.58)), float(rng.uniform(-0.88, -0.68)), float(rng.uniform(-0.35, -0.05))
+        elif zone == 1:  # left tabletop margin beside crate
+            sx, sy, sz = float(rng.uniform(0.04, 0.08)), float(rng.uniform(0.04, 0.09)), float(rng.uniform(0.02, 0.045))
+            px, py, pz = float(rng.uniform(0.14, 0.50)), float(rng.uniform(-0.58, -0.49)), 0.5 * sz
+        else:  # right floor / table margin beyond Jetson & crate
+            sx, sy, sz = float(rng.uniform(0.05, 0.14)), float(rng.uniform(0.05, 0.14)), float(rng.uniform(0.025, 0.07))
+            px, py, pz = float(rng.uniform(-0.08, 0.54)), float(rng.uniform(0.17, 0.35)), float(rng.uniform(-0.20, 0.0))
+        p["t_op"].Set(Gf.Vec3d(px, py, pz))
+        p["rz_op"].Set(float(rng.uniform(-180.0, 180.0)))
+        p["s_op"].Set(Gf.Vec3f(sx, sy, sz))
+        base_col = palette[int(rng.integers(0, len(palette)))]
+        tint = np.clip(np.array(base_col) * rng.uniform(0.8, 1.2, size=3), 0.01, 0.85)
+        p["diff_in"].Set(Gf.Vec3f(float(tint[0]), float(tint[1]), float(tint[2])))
+        p["rough_in"].Set(float(rng.uniform(0.25, 0.65)))
+
+
+def _set_dome_yaw(dome_prim, yaw_deg: float) -> None:
+    """Rotate DomeLight HDRI safely regardless of existing XformOp type."""
+    from pxr import Gf, UsdGeom
+
+    xf = UsdGeom.Xformable(dome_prim)
+    rad = math.radians(float(yaw_deg))
+    for op in xf.GetOrderedXformOps():
+        op_type = op.GetOpType()
+        if op_type == UsdGeom.XformOp.TypeOrient:
+            q = Gf.Quatf(math.cos(0.5 * rad), 0.0, 0.0, math.sin(0.5 * rad))
+            op.Set(q if op.GetPrecision() == UsdGeom.XformOp.PrecisionFloat else Gf.Quatd(q))
+            return
+        if op_type == UsdGeom.XformOp.TypeRotateZ:
+            op.Set(float(yaw_deg))
+            return
+        if op_type == UsdGeom.XformOp.TypeRotateXYZ:
+            op.Set(Gf.Vec3d(0.0, 0.0, float(yaw_deg)) if op.GetPrecision() == UsdGeom.XformOp.PrecisionDouble else Gf.Vec3f(0.0, 0.0, float(yaw_deg)))
+            return
+    xf.AddRotateZOp().Set(float(yaw_deg))
+
+
+def _randomize_lighting(stage, rng: np.random.Generator, layout: dict, rect_lights: list[dict], fixed: bool = False) -> None:
     from pxr import Gf, UsdLux
 
+    lcfg = layout.get("lighting", {})
     dome = stage.GetPrimAtPath("/World/DomeLight")
     if dome.IsValid():
         light = UsdLux.DomeLight(dome)
-        light.GetIntensityAttr().Set(880.0 if fixed else float(rng.uniform(760.0, 1020.0)))
-        tint = np.array([1.0, 1.0, 1.0]) if fixed else rng.uniform(0.95, 1.03, size=3)
+        d_lo, d_hi = lcfg.get("dome_intensity_range", [700.0, 1050.0])
+        d_fix = float(lcfg.get("dome_intensity_fixed", 850.0))
+        light.GetIntensityAttr().Set(d_fix if fixed else float(rng.uniform(d_lo, d_hi)))
+        tint = np.array([1.0, 1.0, 1.0]) if fixed else rng.uniform(0.94, 1.04, size=3)
         light.GetColorAttr().Set(Gf.Vec3f(float(tint[0]), float(tint[1]), float(tint[2])))
+        _set_dome_yaw(dome, 35.0 if fixed else float(rng.uniform(0.0, 360.0)))
+
+    r_lo, r_hi = lcfg.get("rect_intensity_range", [1800.0, 3600.0])
+    r_fix = float(lcfg.get("rect_intensity_fixed", 2600.0))
+    for rh in rect_lights:
+        rl = UsdLux.RectLight(rh["prim"])
+        rl.GetIntensityAttr().Set(r_fix if fixed else float(rng.uniform(r_lo, r_hi)))
+        bx, by, bz = rh["base_pos"]
+        if fixed:
+            rl.GetColorAttr().Set(Gf.Vec3f(1.0, 0.99, 0.97))
+            rh["t_op"].Set(Gf.Vec3d(bx, by, bz))
+            rh["rz_op"].Set(0.0)
+        else:
+            warmth = float(rng.uniform(-0.05, 0.05))
+            rl.GetColorAttr().Set(Gf.Vec3f(1.0 + max(0.0, warmth), 0.98, 1.0 - warmth))
+            rh["t_op"].Set(
+                Gf.Vec3d(
+                    bx + float(rng.uniform(-0.22, 0.22)),
+                    by + float(rng.uniform(-0.22, 0.22)),
+                    bz + float(rng.uniform(-0.15, 0.15)),
+                )
+            )
+            rh["rz_op"].Set(float(rng.uniform(-35.0, 35.0)))
+
     dist = stage.GetPrimAtPath("/World/DistantLight")
     if dist.IsValid():
         light = UsdLux.DistantLight(dist)
-        light.GetIntensityAttr().Set(820.0 if fixed else float(rng.uniform(680.0, 980.0)))
+        s_lo, s_hi = lcfg.get("distant_intensity_range", [300.0, 650.0])
+        s_fix = float(lcfg.get("distant_intensity_fixed", 450.0))
+        light.GetIntensityAttr().Set(s_fix if fixed else float(rng.uniform(s_lo, s_hi)))
+
+
+def _randomize_materials(stage, rng: np.random.Generator, block_meta: list[dict], layout: dict, fixed: bool = False) -> None:
+    """Jitter block & bin shader roughness and subtle diffuse tint from fixed base albedos."""
+    from pxr import Gf, Usd, UsdShade
+
+    base_housing = {
+        "blue": (np.array([0.015, 0.075, 0.26]), 0.24),
+        "black": (np.array([0.011, 0.012, 0.014]), 0.26),
+        "beige": (np.array([0.42, 0.36, 0.25]), 0.30),
+    }
+    for meta in block_meta:
+        shader_prim = stage.GetPrimAtPath(f"/World/envs/env_0/{meta['name']}/looks/housing_mat/Shader")
+        if not shader_prim.IsValid():
+            continue
+        shader = UsdShade.Shader(shader_prim)
+        base_rgb, base_rough = base_housing[meta["color"]]
+        if fixed:
+            rgb, rough = base_rgb, base_rough
+        else:
+            rgb = np.clip(base_rgb * rng.uniform(0.88, 1.12, size=3), 0.005, 0.85)
+            rough = float(np.clip(base_rough + rng.uniform(-0.07, 0.09), 0.12, 0.45))
+        diff_in = shader.GetInput("diffuseColor")
+        if diff_in:
+            diff_in.Set(Gf.Vec3f(float(rgb[0]), float(rgb[1]), float(rgb[2])))
+        rough_in = shader.GetInput("roughness")
+        if rough_in:
+            rough_in.Set(rough)
+
+    bin_bases = [
+        ("/World/Bins/KitBin", np.array(layout["kit_bin"]["color"], dtype=np.float64), 0.22),
+        ("/World/Bins/RejectBin", np.array(layout["reject_bin"]["color"], dtype=np.float64), 0.22),
+        ("/World/Bins/SourceCrate", np.array(layout["source_crate"]["color"], dtype=np.float64), 0.28),
+    ]
+    for prefix, base_col, base_r in bin_bases:
+        col = base_col if fixed else np.clip(base_col * rng.uniform(0.88, 1.12, size=3), 0.005, 0.80)
+        rough = base_r if fixed else float(np.clip(base_r + rng.uniform(-0.06, 0.08), 0.14, 0.45))
+        for part in ("floor", "wall_px", "wall_nx", "wall_py", "wall_ny"):
+            mat_parent = stage.GetPrimAtPath(f"{prefix}/{part}")
+            if not mat_parent.IsValid():
+                continue
+            for desc in Usd.PrimRange(mat_parent):
+                if desc.GetTypeName() == "Shader":
+                    sh = UsdShade.Shader(desc)
+                    d_in = sh.GetInput("diffuseColor")
+                    r_in = sh.GetInput("roughness")
+                    if d_in:
+                        d_in.Set(Gf.Vec3f(float(col[0]), float(col[1]), float(col[2])))
+                    if r_in:
+                        r_in.Set(rough)
 
 
 def _extract_rgb(cam) -> np.ndarray:
@@ -658,7 +1227,15 @@ def main() -> int:
     wr_h = int(wr_cfg["height"])
     wr_fl = float(wr_cfg["focal_length"])
     wr_ap = float(wr_cfg.get("horizontal_aperture", 20.955))
+    wr_k1 = float(wr_cfg.get("barrel_k1", 0.0))
+    wr_k1_jitter = float(wr_cfg.get("barrel_k1_jitter", 0.0))
     wr_rot = _wrist_cam_xyzw(float(wr_cfg.get("tilt_deg", 12.5)))
+
+    light_cfg = layout.get("lighting", {})
+    hdri_path = light_cfg.get("hdri_path")
+    hdri_file = str(hdri_path) if hdri_path and Path(str(hdri_path)).is_file() else None
+    tex_dir = Path(layout.get("textures_dir", "/workspace/assets/textures"))
+    textures = _ensure_scene_textures(tex_dir)
 
     @configclass
     class KittingSceneCfg(InteractiveSceneCfg):
@@ -669,11 +1246,20 @@ def main() -> int:
         )
         dome_light = AssetBaseCfg(
             prim_path="/World/DomeLight",
-            spawn=sim_utils.DomeLightCfg(intensity=1320.0, color=(1.0, 1.0, 1.0)),
+            spawn=sim_utils.DomeLightCfg(
+                intensity=float(light_cfg.get("dome_intensity_fixed", 850.0)),
+                color=(1.0, 1.0, 1.0),
+                texture_file=hdri_file,
+                texture_format="latlong",
+            ),
         )
         distant_light = AssetBaseCfg(
             prim_path="/World/DistantLight",
-            spawn=sim_utils.DistantLightCfg(intensity=1150.0, color=(1.0, 0.99, 0.97), angle=2.5),
+            spawn=sim_utils.DistantLightCfg(
+                intensity=float(light_cfg.get("distant_intensity_fixed", 450.0)),
+                color=(1.0, 0.99, 0.97),
+                angle=2.5,
+            ),
             init_state=AssetBaseCfg.InitialStateCfg(rot=(0.18, -0.10, 0.0, 0.978)),
         )
         robot: ArticulationCfg = ArticulationCfg(
@@ -753,10 +1339,12 @@ def main() -> int:
 
         scene = instantiate(KittingSceneCfg(num_envs=1, env_spacing=3.0))
 
-        _spawn_cell_environment(layout)
         _spawn_bin("/World/Bins/SourceCrate", layout["source_crate"], with_euro_rim=True)
         _spawn_bin("/World/Bins/KitBin", layout["kit_bin"], with_euro_rim=False)
         _spawn_bin("/World/Bins/RejectBin", layout["reject_bin"], with_euro_rim=False)
+        _spawn_cell_environment(sim.stage, layout, textures)
+        rect_lights = _spawn_overhead_rect_lights(sim.stage, layout)
+        clutter = _spawn_clutter_props(sim.stage, layout, textures)
 
         left_op, right_op = _spawn_visual_gripper(
             sim.stage, "/World/envs/env_0/Robot/wrist_3_link", wr_cfg
@@ -780,7 +1368,10 @@ def main() -> int:
         ov_q_xyzw = _overhead_cam_xyzw(ov_base_pos, ov_base_tgt, roll_rad=0.0)
 
         if args_cli.pose_check:
-            _randomize_lighting(sim.stage, rng, fixed=True)
+            _randomize_lighting(sim.stage, rng, layout, rect_lights, fixed=True)
+            _randomize_materials(sim.stage, rng, block_meta, layout, fixed=True)
+            _randomize_clutter(sim.stage, rng, layout, clutter, fixed=True)
+            barrel_map = _build_barrel_map(wr_w, wr_h, wr_k1)
             cam_overhead.set_world_poses(
                 positions=torch.tensor((ov_base_pos + env_origin)[None, :], dtype=torch.float32, device=sim.device),
                 orientations=torch.tensor(ov_q_xyzw[None, :], dtype=torch.float32, device=sim.device),
@@ -808,10 +1399,13 @@ def main() -> int:
                 scene.update(sim_dt)
 
             rgb_ov = _extract_rgb(cam_overhead)
-            rgb_wr = _extract_rgb(cam_wrist)
+            rgb_wr = _apply_barrel_distortion(_extract_rgb(cam_wrist), barrel_map)
             cv2.imwrite(str(out_root / "cam_overhead.jpg"), cv2.cvtColor(rgb_ov, cv2.COLOR_RGB2BGR))
             cv2.imwrite(str(out_root / "cam_wrist.jpg"), cv2.cvtColor(rgb_wr, cv2.COLOR_RGB2BGR))
-            print(f"[OK] pose-check saved to {out_root} (ov={rgb_ov.shape}, wr={rgb_wr.shape})")
+            print(
+                f"[OK] pose-check saved to {out_root} "
+                f"(ov={rgb_ov.shape} mean={rgb_ov.mean():.1f}, wr={rgb_wr.shape} mean={rgb_wr.mean():.1f})"
+            )
             return 0
 
         generated = 0
@@ -822,8 +1416,12 @@ def main() -> int:
             attempts += 1
             target_color = args_cli.colors[generated % len(args_cli.colors)]
 
-            # Randomize lighting & slight overhead camera jitter per episode
-            _randomize_lighting(sim.stage, rng, fixed=False)
+            # Randomize HDRI/ceiling lighting, plastic roughness/albedo, clutter, distortion, & overhead jitter
+            _randomize_lighting(sim.stage, rng, layout, rect_lights, fixed=False)
+            _randomize_materials(sim.stage, rng, block_meta, layout, fixed=False)
+            _randomize_clutter(sim.stage, rng, layout, clutter, fixed=False)
+            k1_ep = max(0.0, wr_k1 + float(rng.uniform(-wr_k1_jitter, wr_k1_jitter)))
+            barrel_map = _build_barrel_map(wr_w, wr_h, k1_ep)
             jitter_eye = ov_base_pos + env_origin + rng.uniform(-0.006, 0.006, size=3)
             jitter_tgt = ov_base_tgt + env_origin + rng.uniform(-0.005, 0.005, size=3)
             jitter_roll = float(rng.uniform(-0.015, 0.015))
@@ -923,7 +1521,7 @@ def main() -> int:
                 states_g.append(float(g_cmd))
 
                 rgb_ov = _extract_rgb(cam_overhead)
-                rgb_wr = _extract_rgb(cam_wrist)
+                rgb_wr = _apply_barrel_distortion(_extract_rgb(cam_wrist), barrel_map)
                 cv2.imwrite(str(ov_dir / f"{frame_idx:06d}.jpg"), cv2.cvtColor(rgb_ov, cv2.COLOR_RGB2BGR))
                 cv2.imwrite(str(wr_dir / f"{frame_idx:06d}.jpg"), cv2.cvtColor(rgb_wr, cv2.COLOR_RGB2BGR))
 
