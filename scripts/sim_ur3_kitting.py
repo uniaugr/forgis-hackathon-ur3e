@@ -1746,7 +1746,9 @@ def main() -> int:
             engage_failed = False
             z_block_start = float(settled[target_idx, 2])
 
+            prof = {"step": 0.0, "cam": 0.0, "write": 0.0}
             for frame_idx, (q_cmd, g_cmd) in enumerate(traj):
+                t_a = time.time()
                 q_cmd_t = torch.tensor(q_cmd, dtype=torch.float32, device=sim.device).unsqueeze(0)
                 for sub in range(substeps):
                     robot.actuators.target_command.set_position_index(value=q_cmd_t)
@@ -1781,6 +1783,8 @@ def main() -> int:
                         _update_assets()
                 if engage_failed:
                     break
+                prof["step"] += time.time() - t_a
+                t_a = time.time()
 
                 # Sample state + dual RGB cameras at 15 Hz
                 q_meas = robot.data.joint_pos.torch[0].detach().cpu().numpy().astype(np.float32)
@@ -1790,15 +1794,18 @@ def main() -> int:
 
                 rgb_ov = _extract_rgb(cam_overhead)
                 rgb_wr = _apply_wrist_distortion(_extract_rgb(cam_wrist), wrist_map)
+                prof["cam"] += time.time() - t_a
+                t_a = time.time()
                 cv2.imwrite(str(ov_dir / f"{frame_idx:06d}.jpg"), cv2.cvtColor(rgb_ov, cv2.COLOR_RGB2BGR))
                 cv2.imwrite(str(wr_dir / f"{frame_idx:06d}.jpg"), cv2.cvtColor(rgb_wr, cv2.COLOR_RGB2BGR))
+                prof["write"] += time.time() - t_a
 
                 if args_cli.save_debug_frames and frame_idx in (0, len(traj) - 1):
                     print(
                         f"  ep_{generated:04d} f{frame_idx:03d}: ov_mean={rgb_ov.mean():.1f} wr_mean={rgb_wr.mean():.1f}"
                     )
 
-            _log(f"attempt {attempts}: {len(states_j)} frames recorded in {time.time() - t_ep0:.1f}s")
+            _log(f"attempt {attempts}: {len(states_j)} frames recorded in {time.time() - t_ep0:.1f}s  (physics+render {prof['step']:.1f}s, camera readback {prof['cam']:.1f}s, jpeg writes {prof['write']:.1f}s)")
             # (5) Automatic quality check on what physics actually did
             final = _read_blocks()
             others = [i for i in range(len(block_meta)) if i != target_idx]

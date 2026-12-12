@@ -11,7 +11,7 @@
 # Optional env overrides:
 #   BASE_MODEL=nvidia/GR00T-N1.7-3B  BATCH_SIZE=32  MAX_STEPS=10000
 #   GROOT_ACTION_HORIZON=16          NUM_GPUS=1     ISAAC_GROOT_DIR=~/Isaac-GR00T
-#   SAVE_STEPS=1000  DATALOADER_WORKERS=4  GROOT_EXTRA_ARGS='--no-tune-diffusion-model'  (extra launch_finetune flags)
+#   SAVE_STEPS=1000  SAVE_TOTAL_LIMIT=2  DATALOADER_WORKERS=4  GROOT_EXTRA_ARGS='--no-tune-diffusion-model'  (extra launch_finetune flags)
 # The Hugging Face token (for the gated nvidia/Cosmos-Reason2-2B backbone) is read from ~/.cache/huggingface/token
 # or $HF_TOKEN; it is never stored in this repo.
 set -euo pipefail
@@ -33,6 +33,7 @@ BATCH_SIZE="${BATCH_SIZE:-32}"
 MAX_STEPS="${MAX_STEPS:-10000}"
 NUM_GPUS="${NUM_GPUS:-1}"
 SAVE_STEPS="${SAVE_STEPS:-1000}"
+SAVE_TOTAL_LIMIT="${SAVE_TOTAL_LIMIT:-2}"  # each checkpoint is ~14 GB
 DATALOADER_WORKERS="${DATALOADER_WORKERS:-4}"
 MODALITY_CONFIG="${REPO_ROOT}/config/gr00t_ur3_modality.py"
 
@@ -64,7 +65,14 @@ mkdir -p "${TRITON_CACHE_DIR}"
 #   apt-get install -y cuda-nvcc-12-8   (after adding NVIDIA's apt repo, see Isaac-GR00T's install_deps.sh)
 if [[ -z "${CUDA_HOME:-}" && -d /usr/local/cuda ]]; then export CUDA_HOME=/usr/local/cuda; fi
 cd "${ISAAC_GROOT_DIR}"
-env -u UV_PROJECT_ENVIRONMENT -u VIRTUAL_ENV uv run python gr00t/experiment/launch_finetune.py \
+# One GPU: plain python. Several GPUs: GR00T needs torchrun with WORLD_SIZE == --num-gpus (it uses DeepSpeed ZeRO then).
+# --global-batch-size is split across the GPUs, so BATCH_SIZE=256 on 8 GPUs is 32 per GPU.
+if [[ "${NUM_GPUS}" -gt 1 ]]; then
+  LAUNCH=(torchrun --standalone --nproc_per_node="${NUM_GPUS}")
+else
+  LAUNCH=(python)
+fi
+env -u UV_PROJECT_ENVIRONMENT -u VIRTUAL_ENV uv run "${LAUNCH[@]}" gr00t/experiment/launch_finetune.py \
   --base-model-path "${BASE_MODEL}" \
   --dataset-path "${DATASET_DIR}" \
   --embodiment-tag NEW_EMBODIMENT \
@@ -74,6 +82,7 @@ env -u UV_PROJECT_ENVIRONMENT -u VIRTUAL_ENV uv run python gr00t/experiment/laun
   --global-batch-size "${BATCH_SIZE}" \
   --max-steps "${MAX_STEPS}" \
   --save-steps "${SAVE_STEPS}" \
+  --save-total-limit "${SAVE_TOTAL_LIMIT}" \
   --dataloader-num-workers "${DATALOADER_WORKERS}" \
   --color-jitter-params brightness 0.3 contrast 0.4 saturation 0.5 hue 0.08 \
   ${GROOT_EXTRA_ARGS:-}
