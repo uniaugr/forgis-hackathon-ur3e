@@ -10,6 +10,7 @@ on its own line.
 
 import math
 import os
+import shutil
 import sys
 import time
 
@@ -25,24 +26,37 @@ def main() -> int:
     lo = [math.degrees(v) for v in cell.capabilities()["joint_min"]]
     hi = [math.degrees(v) for v in cell.capabilities()["joint_max"]]
     last_mode = None
+    last_near: list[str] = []
     z_min = math.inf
+    lowest_snapshot: tuple[tuple[float, float, float], list[int], str] | None = None
     try:
         while True:
             st = cell.state()
             x, y, z = st["tcp_pose"][:3]
-            z_min = min(z_min, z)
             deg = [math.degrees(v) for v in st["position"]]
+            rdeg = [round(d) for d in deg]
+            if z < z_min:
+                z_min = z
+                lowest_snapshot = ((x, y, z), rdeg, st["mode"])
             near = [f"j{i + 1}={d:.0f}" for i, (d, a, b) in enumerate(zip(deg, lo, hi)) if min(d - a, b - d) < 5]
-            line = (f"{st['mode']:<16} tool x {x:+.3f} y {y:+.3f} z {z:+.3f} (lowest {z_min:+.3f}) | "
-                    f"joints {[round(d) for d in deg]}" + (f" | NEAR JOINT LIMIT {near}" if near else ""))
             if st["mode"] != last_mode:
                 print(f"\n>>> mode is now {st['mode']}")
                 last_mode = st["mode"]
-            sys.stdout.write("\r" + line[:150].ljust(150))
+            if near != last_near:
+                if near:
+                    print(f"\n>>> NEAR JOINT LIMIT: {', '.join(near)}")
+                last_near = near
+            jstr = ",".join(str(d) for d in rdeg)
+            line = f"{st['mode']} x{x:+.3f} y{y:+.3f} z{z:+.3f} min{z_min:+.3f} j[{jstr}]"
+            width = max(40, shutil.get_terminal_size((80, 24)).columns - 1)
+            sys.stdout.write("\r" + line[:width].ljust(width))
             sys.stdout.flush()
             time.sleep(0.2)
     except KeyboardInterrupt:
         print()
+        if lowest_snapshot is not None:
+            (lx, ly, lz), lj, lmode = lowest_snapshot
+            print(f"Lowest z: {lz:+.3f} m at x={lx:+.3f} y={ly:+.3f} (mode={lmode}, joints={lj})")
     except CellError as e:
         print(f"\n{e}")
         return 1
