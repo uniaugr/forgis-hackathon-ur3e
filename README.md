@@ -37,3 +37,33 @@ uv run python scripts/camera_view.py --height 360            # smaller window fo
 | **`s`** | Save full-resolution snapshot(s) to `captures/` |
 | **`r`** | Reset peak sharpness counter |
 | **`q`** or **`Esc`** | Quit |
+
+## Leader-arm teleop
+
+Drive the UR3e from a LeRobot SO-101 leader arm (design: `docs/teleop_leader.md`). Joint-to-joint, the tool pitch
+held at its engage value, engaged by a clutch: only the leader's motion while engaged is copied, so engaging never
+jumps. **Someone stays at the e-stop for every non-dry run.**
+
+1. Plug the leader into the laptop (`ls /dev/tty.usbmodem*`); the laptop reaches the cell over the event's Wi-Fi.
+2. In `teleop.json`, set `port` and `leader_id` (the leader's lerobot calibration in
+   `~/.cache/huggingface/lerobot/calibration/teleoperators/so_leader/`). `CELL_TOKEN` comes from `.env`.
+3. Dry run (no servo): move each leader joint and check that the right UR target moves the right way; fix the signs
+   in `sign_scale`, and the gripper direction with `gripper.invert`.
+4. Teleop. First live run with `"max_speed_rad_s": 0.3`.
+
+```bash
+uv run python teleop.py --dry      # leader angles -> UR targets, nothing moves
+uv run python teleop.py            # teleop
+uv run python teleop.py selftest   # checks of the pure logic, no hardware
+```
+
+| Key | Effect |
+|---|---|
+| **Space** | Engage (the arm follows the leader from here) / disengage (the arm stops where it is) |
+| **`q`** or Ctrl-C | Disengage and quit |
+
+Leader `shoulder_pan`, `shoulder_lift`, `elbow_flex` and `wrist_roll` drive UR base, shoulder, elbow and wrist3; wrist1
+keeps the tool pitch, wrist2 is held, the leader's `wrist_flex` is unused. The gripper closes above
+`gripper.close_above` and opens below `gripper.open_below`. The arm holds ("holding, elbow ..." / "shoulder ...")
+rather than step closer to a singularity; move the leader back and it follows again. Knobs in `teleop.json`: `rate_hz`, `lookahead_s` (0.15 for Wi-Fi;
+~0.06 on Ethernet), `max_speed_rad_s`, `sign_scale`, `gripper`, `singularity_margin`; `--port`, `--leader-id`, `--config` override the file.
