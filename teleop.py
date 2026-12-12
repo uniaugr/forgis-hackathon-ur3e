@@ -38,7 +38,9 @@ OPERATING_MODE, TORQUE_ENABLE, GOAL_POSITION, GOAL_SPEED = 33, 40, 42, 46  # 1, 
 MATCH_SPEED, MATCH_TOL = 400, math.radians(2)  # the leader moving itself: steps/s (~35 deg/s); done within
 BASE, SHOULDER, ELBOW, WRIST1, WRIST2, WRIST3 = range(6)  # the UR's capabilities()["joint_names"] order
 SHAPE = {"shoulder_pan": BASE, "shoulder_lift": SHOULDER, "elbow_flex": ELBOW, "wrist_flex": WRIST1}  # matched
-A2, A3, D5 = -0.24355, -0.2132, 0.08535  # UR3e DH (m)
+A2, A3, D5 = -0.24365, -0.21325, 0.08535  # UR3 DH (m): the cell's capabilities()["robot"]; UR3e's are 2 cm off
+DH = ((0.1519, 0, math.pi / 2), (0, A2, 0), (0, A3, 0), (0.11235, 0, math.pi / 2), (D5, 0, -math.pi / 2),
+      (0.0819, 0, 0))  # (d, a, alpha) per joint
 
 
 class LeaderError(Exception):
@@ -143,11 +145,39 @@ def singularity(prev: list[float], new: list[float], margin: dict) -> str | None
     return None
 
 
-def guarded_step(prev: list[float], target: list[float], max_step: float, margin: dict) -> tuple[list[float], str | None]:
-    """The clamped step towards target and the singularity it is held off from (None). A hold keeps shoulder,
-    elbow and wrist1; base and wrist3 still follow, they don't change |det J|."""
+def flange(q: list[float]) -> tuple[list[list[float]], list[float]]:
+    """The flange's rotation (3x3) and position (m) in the base frame: UR3 forward kinematics."""
+    R, p = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0, 0.0, 0.0]
+    for th, (d, a, al) in zip(q, DH):
+        ct, st, ca, sa = math.cos(th), math.sin(th), math.cos(al), math.sin(al)
+        A, t = [[ct, -st * ca, st * sa], [st, ct * ca, -ct * sa], [0.0, sa, ca]], [a * ct, a * st, d]
+        p = [p[i] + sum(R[i][k] * t[k] for k in range(3)) for i in range(3)]
+        R = [[sum(R[i][k] * A[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+    return R, p
+
+
+def tool_offset(q: list[float], tcp_pose: list[float]) -> list[float]:
+    """The TCP in the flange frame, from the cell's tcp_pose ([x, y, z, ...], base frame) at joints q."""
+    R, p = flange(q)
+    return [sum(R[k][i] * (tcp_pose[k] - p[k]) for k in range(3)) for i in range(3)]
+
+
+def tip_z(q: list[float], tool: list[float]) -> float:
+    """The TCP's height (m, base frame) at joints q."""
+    R, p = flange(q)
+    return p[2] + sum(R[2][k] * tool[k] for k in range(3))
+
+
+def guarded_step(prev: list[float], target: list[float], max_step: float, margin: dict,
+                 gap=None) -> tuple[list[float], str | None]:
+    """The clamped step towards target and the singularity (or floor) it is held off from (None). gap(q): the
+    TCP's height above the floor (m; None: no floor); a step that ends below it and lower than prev is held, so the
+    tool never pushes into the table (the UR's protective stop). A hold keeps shoulder, elbow and wrist1; base and
+    wrist3 still follow, they don't change |det J| nor the height of a tool along the wrist3 axis."""
     step = clamp_step(prev, target, max_step)
     near = singularity(prev, step, margin)
+    if not near and gap and gap(step) < min(0.0, gap(prev)):
+        near = "floor: the tool at floor_z_m"
     if near:
         step = clamp_step(prev, [target[i] if i in (BASE, WRIST3) else p for i, p in enumerate(prev)], max_step)
     return step, near
@@ -302,13 +332,20 @@ def save_offsets(path: Path, leader_id: str, off: dict) -> None:
     path.write_text("{\n" + ",\n".join(f"  {json.dumps(k)}: {json.dumps(v)}" for k, v in cfg.items()) + "\n}\n")
 
 
-def engage(cell: Cell | None, dry: bool, lookahead_s: float) -> list[float]:
-    """The UR joints to clutch onto (q0). Not dry: the servo started, its first batch holding q0."""
+def engage(cell: Cell | None, dry: bool, lookahead_s: float) -> tuple[list[float], list[float] | None]:
+    """The UR joints to clutch onto (q0) and the TCP in the flange frame (None without the cell). Not dry: the
+    servo started, its first batch holding q0."""
     q0 = ur_joints(cell)
+    tool = None
+    if cell:
+        tcp = cell.state()["tcp_pose"]
+        if any(math.isnan(v) for v in tcp[:3]):
+            raise CellError(f"no tcp_pose in state(): {tcp}")
+        tool = tool_offset(q0, tcp)
     if not dry:
         cell.servo_start()
         cell.servo([lookahead_s], [q0])
-    return q0
+    return q0, tool
 
 
 def disengage(cell: Cell | None, dry: bool, feed: dict) -> None:
@@ -385,7 +422,8 @@ def teleop(cfg: dict, dry: bool, path: Path) -> None:
                             L, _ = leader.read()
                             t0 = time.perf_counter()  # the match's seconds aren't a late tick
                         say("starting the servo...")
-                        q0, L0 = engage(cell, dry, lookahead_s), L
+                        (q0, tool), L0 = engage(cell, dry, lookahead_s), L
+                        gap = (lambda q: tip_z(q, tool) - cfg["floor_z_m"]) if tool else None
                         prev, engaged, dry_grip, held = q0, True, None, None
                         say("engaged")
                     elif k == "c" and not engaged:
@@ -398,7 +436,7 @@ def teleop(cfg: dict, dry: bool, path: Path) -> None:
                             say("c needs the cell: no UR pose to match")
                     if engaged:
                         target = map_target(q0, {m: L[m] - L0[m] for m in L}, s)
-                        prev, near = guarded_step(prev, target, max_step, cfg["singularity_margin"])
+                        prev, near = guarded_step(prev, target, max_step, cfg["singularity_margin"], gap)
                         if near != held:  # once per change
                             say(f"holding, {near}: move the leader back" if near else "moving again")
                             held = near
@@ -476,6 +514,20 @@ def selftest() -> None:
     held = elbow(-0.20)  # inside the margin, the target deeper
     step, near = guarded_step(held, [0.2, -1.0, -0.15, -1.0, 1.5, -0.2], 0.02, margin)
     assert near and step[1:4] == held[1:4] and math.isclose(step[0], 0.02) and math.isclose(step[5], -0.02), step
+    down = [math.radians(v) for v in (-86.9, -71.8, -99.8, -98.4, 90, 12.6)]  # the cell's tool-down pose
+    R, f = flange(down)
+    assert all(math.isclose(R[i][2], z, abs_tol=1e-3) for i, z in enumerate((0, 0, -1))), "flange points down"
+    tool = [0.01, 0.02, 0.15]
+    tcp = [f[i] + sum(R[i][k] * tool[k] for k in range(3)) for i in range(3)]
+    assert all(math.isclose(a, b, abs_tol=1e-12) for a, b in zip(tool_offset(down, tcp), tool)), "offset round trip"
+    assert math.isclose(tip_z(down, tool), tcp[2], abs_tol=1e-12)
+    gap = lambda q: tip_z(q, tool) - (tcp[2] - 0.0005)  # the floor 0.5 mm under the tool
+    moves = [map_target(down, {**dict.fromkeys(s, 0.0), "shoulder_lift": v}, s) for v in (-0.01, 0.01)]
+    lower, upper = sorted(moves, key=lambda q: tip_z(q, tool))
+    assert tip_z(lower, tool) < tcp[2] - 0.0005 < tcp[2] < tip_z(upper, tool), "1 cm of shoulder moves the tool mm"
+    assert guarded_step(down, lower, 0.02, margin, gap)[1].startswith("floor"), "into the floor: held"
+    assert guarded_step(down, upper, 0.02, margin, gap)[1] is None, "up from the floor: allowed"
+    assert guarded_step(down, lower, 0.02, margin)[1] is None, "no floor without gap"
     small = [v + 0.01 for v in q0]
     assert clamp_step(q0, small, 0.02) == small, "small steps pass unchanged"
 

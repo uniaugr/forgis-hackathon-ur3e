@@ -65,8 +65,9 @@ uv run python teleop.py selftest   # checks of the pure logic, no hardware
 
 Leader `shoulder_pan`, `shoulder_lift`, `elbow_flex` and `wrist_roll` drive UR base, shoulder, elbow and wrist3; wrist1
 keeps the tool pitch, wrist2 is held, the leader's `wrist_flex` is unused. The gripper closes above
-`gripper.close_above` and opens below `gripper.open_below`. The arm holds ("holding, elbow ..." / "shoulder ...";
+`gripper.close_above` and opens below `gripper.open_below`. The arm holds ("holding, elbow ..." / "shoulder ..." / "floor ...";
 base and wrist3 still follow pan and roll) rather than step closer to a singularity; move the leader back and it follows again. Once a shape is saved (`c`),
 every Space first drives the leader's own motors (slowly, ~35°/s) into the UR's current shape, pan to wrist_flex,
 then switches them off: the UR never moves for this. Knobs in `teleop.json`: `rate_hz`, `lookahead_s` (0.15 for Wi-Fi;
-~0.06 on Ethernet), `max_speed_rad_s`, `sign_scale` (its `wrist_flex` only for shape matching), `gripper`, `singularity_margin`; `--port`, `--leader-id`, `--config` override the file.
+~0.06 on Ethernet), `max_speed_rad_s`, `sign_scale` (its `wrist_flex` only for shape matching), `gripper`, `singularity_margin`, `floor_z_m` (the lowest TCP height, m, base frame: just above the table, so
+the tool never presses on it and trips a protective stop); `--port`, `--leader-id`, `--config` override the file.

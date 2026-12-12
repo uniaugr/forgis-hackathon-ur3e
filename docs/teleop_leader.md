@@ -80,6 +80,11 @@ either margin, or across the singularity, is dropped: shoulder, elbow and wrist1
 being servoed; moving out of a margin is always allowed. The servo is joint space, so no IK can blow up near a
 singularity; the hold keeps the arm and the recorded demos clear of poses a Cartesian controller can't use.
 
+**Floor hold**: pressing the tool into the table trips the UR's protective stop. On engage the TCP's offset in the
+flange frame comes from `state()["tcp_pose"]` and forward kinematics (the cell's arm is a **UR3**, `capabilities()["robot"]`:
+UR3e DH are ~2 cm off at the wrist; UR3 DH agree with the cell's TCP within ~2 mm). A step whose TCP ends below
+`floor_z_m` (default 0.005 m) and lower than the previous one is held like a singularity; moving up is always allowed.
+
 **Shape matching on engage**: the feel depends on the two arms having the same shape far more than on their link
 lengths (same shape: tip directions within ~8°, 14° folded; 45° of elbow apart: ~35°). Once per leader, posed by eye
 like the UR, `c` saves `leader_offset.<leader_id>` = UR angle − sign·leader angle for pan, lift, elbow, wrist_flex
@@ -121,7 +126,8 @@ wrist_roll and the gripper aren't moved. The UR never moves for this. A dry run 
   "max_speed_rad_s": 1.0,
   "sign_scale": {"shoulder_pan": 1.0, "shoulder_lift": 1.0, "elbow_flex": 1.0, "wrist_roll": 1.0},
   "gripper": {"close_above": 0.6, "open_below": 0.4, "invert": false},
-  "singularity_margin": {"elbow_deg": 15, "shoulder_m": 0.1}
+  "singularity_margin": {"elbow_deg": 15, "shoulder_m": 0.1},
+  "floor_z_m": 0.005
 }
 ```
 
