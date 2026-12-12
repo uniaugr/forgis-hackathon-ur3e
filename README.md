@@ -13,10 +13,11 @@ The robot sorts 20 DIN-rail terminal blocks (blue / black / beige, 7 defective) 
 | [docs/cell-setup.md](docs/cell-setup.md) | **Start here.** How to connect to the cell, test it, and the known state of the hardware |
 | [docs/teleop.md](docs/teleop.md) | Keyboard teleop and demonstration recording: how it works, checklist, keys |
 | [docs/data-pipeline.md](docs/data-pipeline.md) | Shared LeRobot v2.1 + GR00T N1.7 dataset contract (sim + Cosmos + real) and Brev training script |
+| [docs/defect-inspection.md](docs/defect-inspection.md) | Stage 3 Qwen3.8-27B defect & color inspection service on `pf-pc27` and laptop client usage |
 | [docs/worklog.md](docs/worklog.md) | What each of us did and found, newest first. Add an entry when you finish something |
 | [docs/challenge-summary.md](docs/challenge-summary.md) | The brief, scoring and rules in one page |
-| `scripts/` | Our own tools: `sim_ur3_kitting.py`, `lerobot_export.py`, `train_gr00t_n17.sh`, `keyboard_teleop.py`, `measure_workspace.py`, `check_kinematics.py`, `watch_state.py`, `fetch_examples.sh` |
-| `tests/` | Offline tests (`uv run python tests/test_teleop_math.py`, `uv run python tests/test_lerobot_export.py`) |
+| `scripts/` | Our own tools: `sim_ur3_kitting.py`, `lerobot_export.py`, `train_gr00t_n17.sh`, `defect_inspector_server.py`, `defect_inspector_client.py`, `setup_pf_inspector.sh`, `keyboard_teleop.py`, `measure_workspace.py`, `check_kinematics.py`, `watch_state.py`, `fetch_examples.sh` |
+| `tests/` | Offline tests (`uv run python tests/test_teleop_math.py`, `uv run python tests/test_lerobot_export.py`, `uv run python tests/test_defect_inspector.py`) |
 | `config/` | Shared cell config (`sim_layout.json`, workspace box) and `gr00t_ur3_modality.py` (GR00T N1.7 embodiment config) |
 | `CLAUDE.md` | Rules for anyone (or any AI assistant) working in this repo, safety first |
 

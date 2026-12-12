@@ -2,6 +2,13 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
+## 2026-12-12: Stage 3 Qwen3.8-27B defect & color inspection service (Joseph)
+- Built `scripts/defect_inspector_server.py` (stdlib HTTP wrapper around `llama-server` with strict JSON schema,
+  automatic reference-image lookup from `refs/`, and `kit`/`reject`/`return_to_source` routing),
+  `scripts/defect_inspector_client.py` (supports saved files, raw bytes, and `--live` `cell_api` capture with
+  auto-downscaling), `scripts/setup_pf_inspector.sh`, `docs/defect-inspection.md`, and offline tests in
+  `tests/test_defect_inspector.py`.
+
 ## 2026-12-12: Isaac Sim UR3 kitting data generator on Brev (Joseph)
 - Set up and verified the pipeline inside Brev container `vscode` (`isaac-launchable-b3636b`, L40S, Isaac Sim 6.2 / Isaac Lab 3.0).
 - Verified `ur3.usd` with `rot=(0,0,1,0)` (XYZW) aligns `wrist_3_link` with `ur_kinematics.flange(q)` to 0.000 mm.
