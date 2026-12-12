@@ -244,3 +244,6 @@ captures/
 datasets/
 sim_rollouts/
 checkpoints/
+
+# pipeline run logs
+runs/

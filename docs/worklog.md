@@ -2,6 +2,13 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
+## 2026-12-12: Pipeline shell + IK path checks (Joseph, branch `joseph/pipeline-shell`, not pushed)
+- `scripts/kitting_pipeline.py`: instruction parser, `Stations`, `Arm` (every path verified before it is sent), GR00T / scripted
+  pickers, Qwen inspector adapter, `KittingRun` state machine with event log + `status.json`. `scripts/ur_ik.py`: closed-form
+  UR3 IK + straight-line planner. `scripts/fake_cell.py`: virtual cell for tests and dry runs. See `docs/pipeline.md`.
+- Finding: tool-down reach above the source crate tops out at z = 0.20 m, so carry height is 0.19 m; preflight checks this.
+- Not done: stations are the sim twin's numbers; nothing has moved the real arm; GrootPicker is tested with a fake policy only.
+
 ## 2026-12-12: Sim data generator made ready for GR00T (box poses, real jumble, grasp check, QC) + training smoke test (Joseph)
 Milestone: start above the middle of the grey crate, grip the piece of the asked colour from 20 jumbled pieces
 (10 blue / 8 black / 2 beige), lift it. All six gaps from the readiness review are addressed.
