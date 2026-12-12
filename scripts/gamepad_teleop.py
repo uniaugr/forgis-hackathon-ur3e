@@ -17,10 +17,14 @@ Uses SDL's GameController mapping, so the button names are the same on 8BitDo, X
 
 Run:  python scripts/gamepad_teleop.py --probe      # nothing moves, shows what the pad sends
       python scripts/gamepad_teleop.py              # drives the arm (someone at the e-stop!)
-Needs CELL_TOKEN in the environment; CELL_HOST defaults to 192.168.252.40.
+      python scripts/gamepad_teleop.py --record "Pick up the block and place it in the tray"
+With --record, Start quits teleop and keeps the episode for upload.
+Reads CELL_TOKEN or the workspace key.txt; CELL_HOST defaults to 192.168.252.40.
 """
 import argparse
+from contextlib import AbstractContextManager, nullcontext
 import os
+import sys
 import threading
 import time
 
@@ -28,8 +32,10 @@ import numpy as np
 import pygame
 from pygame._sdl2 import controller as sdlc
 
-from cell_api import Cell
+from cell_api import Cell, CellError, NoAnswer, Unreachable
 
+from cell_config import DEFAULT_HOST, read_cell_token
+from episode_recorder import EpisodeRecorder, episode_task
 import ur_kinematics as kin   # scripts/ur_kinematics.py (UR3 CB3 forward kinematics + damped least squares)
 
 DT = 0.04            # loop period (s): one servo() call per tick (~30 ms on the event Wi-Fi), as fast as it goes
@@ -184,21 +190,27 @@ class Gripper:
 
     def __init__(self, host, token):
         self.cell = Cell(host, token)
-        self.busy = False
+        self._worker = None
 
     def _run(self, fn):
         try:
             fn()
         except Exception as e:  # noqa: BLE001
             print("\ngripper:", e)
-        self.busy = False
 
     def send(self, close):
-        if self.busy:
+        if self._worker is not None and self._worker.is_alive():
             return
-        self.busy = True
         fn = self.cell.gripper_close if close else self.cell.gripper_open
-        threading.Thread(target=self._run, args=(fn,), daemon=True).start()
+        self._worker = threading.Thread(target=self._run, args=(fn,), daemon=True)
+        self._worker.start()
+
+    def finish_recorded_command(self):
+        if self._worker is not None:
+            self._worker.join(timeout=5.0)
+            if self._worker.is_alive():
+                print("Gripper command still pending. Its final state may be missing from the recording.",
+                      file=sys.stderr)
 
 
 class ArmWatcher:
@@ -277,7 +289,7 @@ def tcp_to_joints(q, offset, twist):
     return qd
 
 
-def teleop(pad, host, token):
+def teleop(pad, host, token, *, recording: AbstractContextManager[str] | None = None):
     cell = Cell(host, token)
     caps = cell.capabilities()
     if "servo" not in caps["commands"]:
@@ -286,16 +298,32 @@ def teleop(pad, host, token):
     if state["mode"] != "ready":
         raise SystemExit(f"Robot mode is {state['mode']!r}, not 'ready' (see docs/cell-setup.md).")
 
+    session = recording if recording is not None else nullcontext()
+    with session:
+        # Recorder startup can take several seconds. Refresh the servo's starting pose afterwards.
+        if recording is not None:
+            state = cell.state()
+            if state["mode"] != "ready":
+                raise SystemExit(f"Robot mode changed to {state['mode']!r} during recorder startup.")
+        run_servo(pad, cell, host, token, state, recording=recording is not None)
+
+
+def run_servo(pad, cell, host, token, state, *, recording):
+    offset = fit_tool_offset(state)
     grip = Gripper(host, token)
     arm = ArmWatcher(host, token, state["position"])
-    offset = fit_tool_offset(state)
     q = list(state["position"])   # where the arm is commanded to be *now*
     tcp_mode, mode_was = True, 0
     print(f"Tool tip {np.round(kin.tcp(q, offset)[:3, 3] * 1000)} mm in the base frame.")
     print("Servo starting in TCP mode. Hold LB to move, Y switches TCP/joint mode, Start quits.")
-    cell.servo_start()
-    last = time.monotonic()
+    stop_servo = True
     try:
+        try:
+            cell.servo_start()
+        except CellError as exc:
+            stop_servo = isinstance(exc, NoAnswer) and not isinstance(exc, Unreachable)
+            raise
+        last = time.monotonic()
         while True:
             now = time.monotonic()
             dt, last = min(now - last, 0.1), now
@@ -337,24 +365,50 @@ def teleop(pad, host, token):
             time.sleep(max(0.0, DT - (time.monotonic() - now)))
     finally:
         arm.stop = True
+        if stop_servo:
+            try:
+                cell.servo_stop()
+            except Exception:  # noqa: BLE001
+                cell.stop()
+            print("\nServo stopped.")
+        if recording:
+            grip.finish_recorded_command()
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default=os.environ.get("CELL_HOST", DEFAULT_HOST))
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--probe", action="store_true", help="show the pad's inputs; nothing moves")
+    mode.add_argument("--latency", action="store_true", help="measure the network round trip; nothing moves")
+    mode.add_argument("--record", metavar="TASK", type=episode_task,
+                      help="record one episode while driving, then keep it for upload")
+    args = ap.parse_args(argv)
+
+    try:
+        if args.probe:
+            probe(open_pad())
+            return 0
         try:
-            cell.servo_stop()
-        except Exception:  # noqa: BLE001
-            cell.stop()
-        print("\nServo stopped.")
+            token = read_cell_token()
+        except ValueError as exc:
+            ap.error(str(exc))
+        if args.latency:
+            latency(args.host, token)
+            return 0
+
+        pad = open_pad()
+        recording = None
+        if args.record is not None:
+            recording = EpisodeRecorder(Cell(args.host, token)).recording(args.record)
+        teleop(pad, args.host, token, recording=recording)
+    except KeyboardInterrupt:
+        return 130
+    except CellError as exc:
+        print(f"Cell error: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--probe", action="store_true", help="show the pad's inputs; nothing moves")
-    ap.add_argument("--host", default=os.environ.get("CELL_HOST", "192.168.252.40"))
-    ap.add_argument("--latency", action="store_true", help="measure the network round trip to the cell; nothing moves")
-    args = ap.parse_args()
-    if args.latency:
-        latency(args.host, os.environ["CELL_TOKEN"])
-        raise SystemExit
-    pad = open_pad()
-    if args.probe:
-        probe(pad)
-    else:
-        teleop(pad, args.host, os.environ["CELL_TOKEN"])
+    raise SystemExit(main())
