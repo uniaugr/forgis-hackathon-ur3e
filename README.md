@@ -14,7 +14,7 @@ The robot sorts 20 DIN-rail terminal blocks (blue / black / beige, 7 defective) 
 | [docs/teleop.md](docs/teleop.md) | Keyboard teleop and demonstration recording: how it works, checklist, keys |
 | [docs/worklog.md](docs/worklog.md) | What each of us did and found, newest first. Add an entry when you finish something |
 | [docs/challenge-summary.md](docs/challenge-summary.md) | The brief, scoring and rules in one page |
-| `scripts/` | Our own tools: `keyboard_teleop.py`, `measure_workspace.py`, `check_kinematics.py`, `fetch_examples.sh` |
+| `scripts/` | Our own tools: `keyboard_teleop.py`, `measure_workspace.py`, `check_kinematics.py`, `watch_state.py` (read-only live monitor), `fetch_examples.sh` |
 | `tests/` | Offline tests of the teleop maths (`python tests/test_teleop_math.py`) |
 | `config/` | Measured values for the cell, shared (workspace box) |
 | `CLAUDE.md` | Rules for anyone (or any AI assistant) working in this repo, safety first |
