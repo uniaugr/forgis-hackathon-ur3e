@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """SO-101 leader arm -> UR3e cell teleop (design: docs/teleop_leader.md).
 
-Joint-to-joint with the tool pitch locked, engaged by a clutch: only the leader's motion while engaged is copied.
+Joint-to-joint, engaged by a clutch: only the leader's motion while engaged is copied.
 
     uv run python teleop.py --dry       # no servo: leader angles -> UR targets (state() read-only if reachable)
     uv run python teleop.py             # teleop: space engage/disengage, c save the leader's shape, q quit
@@ -102,20 +102,19 @@ def wrap(a: float) -> float:
 
 def map_target(q0: list[float], d: dict, s: dict) -> list[float]:
     """UR joint targets from the engage pose q0 and the leader deltas d since engage (rad), s: sign x scale.
-    wrist1 holds the tool pitch shoulder + elbow + wrist1 at its engage value; wrist2 is held; the leader's
-    wrist_flex is unused."""
+    Joint for joint: wrist_flex drives wrist1, wrist_roll wrist3; wrist2 is held."""
     t = list(q0)
     t[BASE] += s["shoulder_pan"] * d["shoulder_pan"]
     t[SHOULDER] += s["shoulder_lift"] * d["shoulder_lift"]
     t[ELBOW] += s["elbow_flex"] * d["elbow_flex"]
-    t[WRIST1] -= (t[SHOULDER] - q0[SHOULDER]) + (t[ELBOW] - q0[ELBOW])  # = p0 - shoulder - elbow, exact at d = 0
+    t[WRIST1] += s["wrist_flex"] * d["wrist_flex"]
     t[WRIST3] += s["wrist_roll"] * d["wrist_roll"]
     return t
 
 
 def clamp_step(prev: list[float], target: list[float], max_step: float) -> list[float]:
     """target, or the step from prev scaled as one vector so no joint moves more than max_step. One factor for
-    all joints keeps the pitch lock exact and the direction unchanged (a per-joint clamp would break both)."""
+    all joints keeps the direction unchanged (a per-joint clamp would bend it)."""
     biggest = max(abs(t - p) for t, p in zip(target, prev))
     if biggest <= max_step:
         return list(target)
@@ -146,7 +145,7 @@ def singularity(prev: list[float], new: list[float], margin: dict) -> str | None
 
 def guarded_step(prev: list[float], target: list[float], max_step: float, margin: dict) -> tuple[list[float], str | None]:
     """The clamped step towards target and the singularity it is held off from (None). A hold keeps shoulder,
-    elbow and wrist1 (pitch exact); base and wrist3 still follow, they don't change |det J|."""
+    elbow and wrist1; base and wrist3 still follow, they don't change |det J|."""
     step = clamp_step(prev, target, max_step)
     near = singularity(prev, step, margin)
     if near:
@@ -444,7 +443,6 @@ def selftest() -> None:
     rng = random.Random(0)
     s = {"shoulder_pan": 1.0, "shoulder_lift": -1.0, "elbow_flex": 0.8, "wrist_flex": -1.0, "wrist_roll": -1.0}
     q0 = [0.3, -1.4, 1.2, -1.37, -1.57, 0.5]
-    p0 = q0[SHOULDER] + q0[ELBOW] + q0[WRIST1]
     assert map_target(q0, dict.fromkeys(s, 0.0), s) == q0, "engage must not jump"
     L = {"shoulder_pan": 0.2, "shoulder_lift": -1.8, "elbow_flex": 1.5, "wrist_flex": 1.4, "wrist_roll": 3.0}
     off = shape_offsets(q0, L, s)
@@ -454,12 +452,12 @@ def selftest() -> None:
     assert all(math.isclose(leader_shape(q1, off, s)[m] - L[m], math.copysign(0.1, s[m])) for m in SHAPE)
     for _ in range(1000):
         prev = map_target(q0, {k: rng.uniform(-1, 1) for k in s}, s)
-        t = map_target(q0, {k: rng.uniform(-1, 1) for k in s}, s)
-        assert math.isclose(t[SHOULDER] + t[ELBOW] + t[WRIST1], p0, abs_tol=1e-9), "pitch lock"
+        d = {k: rng.uniform(-1, 1) for k in s}
+        t = map_target(q0, d, s)
+        assert math.isclose(t[WRIST1], q0[WRIST1] + s["wrist_flex"] * d["wrist_flex"]), "wrist_flex drives wrist1"
         assert t[WRIST2] == q0[WRIST2]
         c = clamp_step(prev, t, 0.02)
         assert max(abs(a - b) for a, b in zip(c, prev)) <= 0.02 + 1e-12, "clamp bounds the step"
-        assert math.isclose(c[SHOULDER] + c[ELBOW] + c[WRIST1], p0, abs_tol=1e-9), "pitch lock after the clamp"
     margin = {"elbow_deg": 15, "shoulder_m": 0.1}
     assert math.isclose(reach([math.radians(v) for v in (-23, -117, -61, -89, 88, -4)]), 0.4089, abs_tol=1e-4)
     for _ in range(1000):  # a step the guard lets through never ends deeper inside a margin, nor across

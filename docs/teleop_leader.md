@@ -8,7 +8,7 @@ arm through `cell_api` (v0.4.0). Data collection (`collect.py --teleop leader`) 
 | Topic | Decision | Why |
 |---|---|---|
 | Scope | Standalone `teleop.py` first | Proves mapping + latency before adding episodes, poses, CSV |
-| Mapping | Joint-to-joint, **tool pitch locked** | No IK; tool stays at its pitch (vertical at home) for top-down picks of flat blocks; consistent demos |
+| Mapping | Joint-to-joint, **wrist for wrist** | No IK; the UR wrist bends and twists like the hand's (a pitch lock was tried: not intuitive) |
 | Engage | **Clutch** (relative deltas) | No jump, no alignment step, re-index the leader like lifting a mouse |
 | Engage control | **Space** toggles, `q` quits (raw terminal, stdlib `termios`/`tty`) | No extra deps; e-stop person stays at the pendant |
 | Gripper | Binary + hysteresis, own thread | `gripper_open/close` block until stopped; `grip_detected` stays usable for auto-success later |
@@ -47,10 +47,9 @@ beyond the cell's own 1 s servo timeout, proportional gripper, hold-to-run.
 
 A failed sync-read raises → disengage (servo_stop), print, stay running.
 
-## Mapping (clutch + pitch lock)
+## Mapping (clutch)
 
-On **engage** (space): read UR joints `q0 = state()["position"]` and leader angles `L0`. Store them plus the pitch
-`p0 = q0.shoulder + q0.elbow + q0.wrist1`. Then `servo_start()` and send the first batch immediately (target = `q0`).
+On **engage** (space): read UR joints `q0 = state()["position"]` and leader angles `L0`. Then `servo_start()` and send the first batch immediately (target = `q0`).
 
 Each tick, with `d = L − L0` (wrist_roll from the accumulated delta):
 
@@ -59,7 +58,7 @@ Each tick, with `d = L − L0` (wrist_roll from the accumulated delta):
 | base | `q0.base + s_pan · d.shoulder_pan` |
 | shoulder | `q0.shoulder + s_lift · d.shoulder_lift` |
 | elbow | `q0.elbow + s_elbow · d.elbow_flex` |
-| wrist1 | `p0 − shoulder − elbow` (pitch held at engage value; leader `wrist_flex` unused) |
+| wrist1 | `q0.wrist1 + s_wflex · d.wrist_flex` |
 | wrist2 | `q0.wrist2` (held) |
 | wrist3 | `q0.wrist3 + s_roll · d.wrist_roll` |
 
@@ -69,8 +68,7 @@ exactly `q0`: no jump by construction. If home is tool-vertical, the tool stays 
 **Disengage** (space again): `servo_stop()`, the arm stops where it is. Re-engaging re-reads `q0`/`L0`.
 
 **Speed clamp**: the per-tick step (new target − previous target, all 6 joints) is **scaled as one vector** by a single
-factor so its largest joint step is ≤ `max_speed_rad_s × dt` (default 1.0 rad/s). Not per-joint: since
-wrist1 = p0 − shoulder − elbow, a per-joint clamp would break the pitch lock; a uniform scale keeps the pitch exact and
+factor so its largest joint step is ≤ `max_speed_rad_s × dt` (default 1.0 rad/s). Not per-joint: a uniform scale keeps
 the motion direction unchanged. A slipped hand or bad read can't fling the arm; the arm lags instead.
 
 **Singularity hold**: a UR's |det J| = |a2·a3·sin(elbow)·sin(wrist2)·reach|, reach = a2·cos(shoulder) +
@@ -78,7 +76,7 @@ a3·cos(shoulder + elbow) + d5·sin(shoulder + elbow + wrist1), the wrist's hori
 the shoulder offset (checked against a numeric Jacobian). wrist2 is held, so only two are reachable: the elbow straight
 (|sin(elbow)| < sin(`singularity_margin.elbow_deg`), default 15°; the cell's elbow limit is 0, i.e. straight) and the
 wrist over the base (|reach| < `singularity_margin.shoulder_m`, default 0.1 m). A clamped step that ends deeper inside
-either margin, or across the singularity, is dropped: shoulder, elbow and wrist1 hold (pitch exact) while base and wrist3, which don't change |det J|, still follow; it keeps
+either margin, or across the singularity, is dropped: shoulder, elbow and wrist1 hold while base and wrist3, which don't change |det J|, still follow; it keeps
 being servoed; moving out of a margin is always allowed. The servo is joint space, so no IK can blow up near a
 singularity; the hold keeps the arm and the recorded demos clear of poses a Cartesian controller can't use.
 
@@ -149,8 +147,8 @@ uv run python teleop.py selftest    # assert-based checks of the pure logic
 
 Pure functions only, no hardware:
 - engage gives zero delta → target == `q0`;
-- pitch invariant: `shoulder + elbow + wrist1 == p0` for random deltas;
-- speed clamp bounds the per-tick step, and the pitch invariant still holds after clamping;
+- wrist_flex drives wrist1, wrist2 held, for random deltas;
+- speed clamp bounds the per-tick step;
 - singularity hold: a step it lets through never ends deeper inside a margin or across; into, deeper, across are held;
 - wrist_roll wrap: 4090 → 5 ticks reads as a small positive delta;
 - gripper hysteresis: no toggling between 0.4 and 0.6;
