@@ -44,8 +44,10 @@ uv run python scripts/camera_view.py --height 360            # smaller window fo
 uv run --env-file .env python scripts/collect_defect_pairs.py
 ```
 
-Open [the local collector](http://127.0.0.1:8095). Hold the terminal block in the gripper toward the head camera and use **Preview both cameras** to check that the head camera (`cam2`) sees the front and the wrist camera (`cam1`) sees the back. **Capture both views** requests one frame from each camera in parallel. Review the stills, retake both if needed, and save with the piece ID, geometry, color, and condition. Use the same ID for repeat captures of one physical piece.
+Open [the local collector](http://127.0.0.1:8095). Hold the terminal block in the gripper toward the head camera and use **Preview both cameras** to check that the head camera (`cam2`) sees the front and the wrist camera (`cam1`) sees the back. **Capture both views** requests one frame from each camera in parallel. Review the stills and retake both if needed.
 
-The collector reads camera frames only. Each saved pair has the original `front.jpg` and `back.jpg` and a `metadata.json` with labels, camera names, and capture times under `captures/defect-pairs/`. Assign the dataset split by physical piece so all repeats of the same piece stay together.
+Tick **Defective** for a damaged piece and **Validation set** to reserve a piece for validation. Color is optional. Both checkboxes clear after saving. Use the same validation choice for all repeats of a physical piece. An unchecked Validation set box saves the pair as unassigned.
+
+The collector reads camera frames only. Each saved pair has an automatic name based on its UTC capture time and a unique suffix. Its folder under `captures/defect-pairs/` contains the original `front.jpg` and `back.jpg` and a `metadata.json` with labels, camera names, and capture times.
 
 To try the interface with two saved JPEGs, run `uv run python scripts/collect_defect_pairs.py --demo front.jpg back.jpg`. Demo pairs default to `captures/defect-pairs-demo/`. Use `--port` and `--output` to select another local port or capture folder.

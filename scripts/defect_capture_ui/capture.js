@@ -32,7 +32,6 @@ let saving = false;
 let preview = null;
 let pair = null;
 const timeFormat = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
-form.elements.session.value = new Date().toISOString().slice(0, 10);
 
 function cameraStatus(state, text) {
   statusBadge.dataset.state = state;
@@ -83,9 +82,6 @@ function render() {
   clearButton.disabled = busy;
 
   for (const field of form.querySelectorAll("input, select")) field.disabled = saving;
-  const defective = form.elements.condition.value === "defective";
-  document.querySelector("#defect-field").hidden = !defective;
-  form.elements.defect_type.required = defective;
 }
 
 async function errorMessage(response) {
@@ -100,9 +96,9 @@ async function errorMessage(response) {
 async function requestPair(signal) {
   const response = await fetch("/api/frames", { cache: "no-store", signal });
   if (!response.ok) throw new Error(await errorMessage(response));
-  const { views } = await response.json();
+  const recording = await response.json();
   if (source === "robot") cameraStatus("ready", "Both cameras responding");
-  return views;
+  return recording;
 }
 
 function stopPreview() {
@@ -116,7 +112,7 @@ function stopPreview() {
 
 async function pollPreview(current) {
   try {
-    const views = await requestPair(current.controller.signal);
+    const { views } = await requestPair(current.controller.signal);
     if (preview !== current) return;
     current.views = views;
     render();
@@ -146,8 +142,7 @@ async function capture() {
   capturing = true;
   render();
   try {
-    const views = await requestPair();
-    pair = { pair_id: crypto.randomUUID(), views };
+    pair = await requestPair();
   } catch (error) {
     showCameraError(error.message || "Capture failed. Try again.");
   } finally {
@@ -169,7 +164,11 @@ async function savePair(event) {
   showFeedback("");
   stopPreview();
   saving = true;
-  const labels = Object.fromEntries(new FormData(form));
+  const labels = {
+    color: form.elements.color.value || null,
+    defective: form.elements.defective.checked,
+    validation: form.elements.validation.checked,
+  };
   render();
   try {
     const response = await fetch("/api/pairs", {
@@ -180,8 +179,10 @@ async function savePair(event) {
     if (!response.ok) throw new Error(await errorMessage(response));
     const saved = await response.json();
     count.textContent = saved.count;
+    form.elements.defective.checked = false;
+    form.elements.validation.checked = false;
     clearCaptures();
-    showFeedback(`Pair saved for ${labels.piece_id.trim()}. Capture again for this piece or change the piece details.`, "success");
+    showFeedback(`Saved ${saved.pair_id}`, "success");
   } catch (error) {
     showFeedback(error.message || "Could not save the pair. Your captures are still here.", "error");
   } finally {
@@ -210,7 +211,6 @@ async function initialize() {
 
 previewButton.addEventListener("click", togglePreview);
 captureButton.addEventListener("click", capture);
-form.elements.condition.addEventListener("change", render);
 form.addEventListener("submit", savePair);
 clearButton.addEventListener("click", () => {
   if (window.confirm("Clear the unsaved pair?")) clearCaptures();

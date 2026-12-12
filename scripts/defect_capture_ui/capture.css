@@ -87,9 +87,8 @@ input, select {
   font-size: .88rem;
 }
 select { padding-right: 5px; }
-.field-help { font-size: .73rem; color: var(--muted); margin-top: -8px; }
-.fields { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 9px; }
-.fields:first-of-type { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); }
+.check { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 7px; cursor: pointer; }
+.check input { width: 18px; min-height: auto; height: 18px; margin: 0; accent-color: var(--accent); }
 .primary { width: 100%; margin-top: 4px; }
 .feedback { padding: 12px 14px; border: 1px solid #bddcc6; background: var(--mint); color: #174b34; border-radius: 8px; font-size: .88rem; overflow-wrap: anywhere; }
 .feedback[data-state="error"] { color: #862e21; background: #fff1e9; border-color: #edcdba; }

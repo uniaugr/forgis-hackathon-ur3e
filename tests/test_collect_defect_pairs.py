@@ -4,7 +4,6 @@ import unittest
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
-from uuid import uuid4
 
 import cv2
 import numpy as np
@@ -34,31 +33,38 @@ class PairCollectorTest(unittest.TestCase):
             cell.return_value.image.side_effect = image
             collector = PairCollector(Path(directory), demo=None)
             payload = {
-                "pair_id": str(uuid4()),
-                "labels": {
-                    "piece_id": "RS-01",
-                    "session": "test",
-                    "geometry": "rs_pro_878_7496",
-                    "color": "blue",
-                    "condition": "good",
-                    "split": "unassigned",
-                },
-                "views": collector.capture_pair(),
+                **collector.capture_pair(),
+                "labels": {"defective": True, "validation": True},
             }
             result = collector.save(payload)
             pair = Path(result["path"])
             self.assertEqual((pair / "front.jpg").read_bytes(), head)
             self.assertEqual((pair / "back.jpg").read_bytes(), wrist)
             metadata = json.loads((pair / "metadata.json").read_text())
+            self.assertRegex(pair.name, r"^[0-9]{8}-[0-9]{6}Z-[0-9a-f]{12}$")
+            self.assertEqual(metadata["pair_id"], pair.name)
+            self.assertEqual(metadata["condition"], "defective")
+            self.assertEqual(metadata["split"], "validation")
+            self.assertIsNone(metadata["color"])
             self.assertEqual(metadata["views"]["front"]["camera"], "cam2")
             self.assertEqual(metadata["views"]["back"]["camera"], "cam1")
             self.assertEqual(collector.save(payload)["count"], 1)
 
-            payload["pair_id"] = str(uuid4())
+            payload = {
+                **collector.capture_pair(),
+                "labels": {"defective": False, "validation": False, "color": "blue"},
+            }
             payload["views"]["back"]["camera"] = "cam2"
             with self.assertRaisesRegex(ValueError, "back view requires cam1"):
                 collector.save(payload)
             self.assertEqual(collector.count(), 1)
+
+            payload["views"]["back"]["camera"] = "cam1"
+            second = Path(collector.save(payload)["path"])
+            metadata = json.loads((second / "metadata.json").read_text())
+            self.assertEqual(metadata["condition"], "good")
+            self.assertEqual(metadata["split"], "unassigned")
+            self.assertEqual(metadata["color"], "blue")
 
 
 if __name__ == "__main__":

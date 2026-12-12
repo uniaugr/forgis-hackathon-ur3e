@@ -7,6 +7,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +16,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = Path(__file__).resolve().with_name("defect_capture_ui")
@@ -27,13 +28,8 @@ STATIC = {
     "/capture.css": ("capture.css", "text/css; charset=utf-8"),
     "/capture.js": ("capture.js", "text/javascript; charset=utf-8"),
 }
-LABELS = {
-    "geometry": ("rs_pro_878_7496", "wieland_wtn_4"),
-    "color": ("blue", "black", "beige"),
-    "condition": ("good", "defective", "uncertain"),
-    "split": ("unassigned", "train", "validation", "test"),
-}
-DEFECTS = ("missing_clamp_screw", "cracked_side", "snapped_rail_foot", "other")
+COLORS = ("blue", "black", "beige")
+RECORDING_ID = re.compile(r"[0-9]{8}-[0-9]{6}Z-[0-9a-f]{12}")
 
 
 def utc_now() -> str:
@@ -43,13 +39,6 @@ def utc_now() -> str:
 def require_jpeg(image: bytes) -> None:
     if not image.startswith(b"\xff\xd8\xff") or len(image) > MAX_FRAME_BYTES:
         raise ValueError("Expected a JPEG frame of at most 8 MiB.")
-
-
-def label_text(labels: dict, key: str) -> str:
-    text = labels.get(key)
-    if not isinstance(text, str) or not 1 <= len(text.strip()) <= 80:
-        raise ValueError(f"Enter a {key.replace('_', ' ')} between 1 and 80 characters.")
-    return text.strip()
 
 
 class PairCollector:
@@ -103,38 +92,36 @@ class PairCollector:
         # Each Cell.image call uses its own socket. Keep the two reads together
         # even if another browser tab is previewing.
         with self.camera_lock, ThreadPoolExecutor(max_workers=len(VIEW_CAMERAS)) as pool:
-            return dict(zip(VIEW_CAMERAS, pool.map(self.read_view, VIEW_CAMERAS)))
+            views = dict(zip(VIEW_CAMERAS, pool.map(self.read_view, VIEW_CAMERAS)))
+        timestamp = datetime.fromisoformat(views["front"]["captured_at"])
+        pair_id = f"{timestamp:%Y%m%d-%H%M%SZ}-{uuid4().hex[:12]}"
+        return {"pair_id": pair_id, "views": views}
 
     def save(self, body: dict) -> dict:
         if not isinstance(body, dict):
             raise ValueError("Expected a pair with labels and both views.")
         pair_id = body.get("pair_id")
-        try:
-            parsed_id = UUID(pair_id) if isinstance(pair_id, str) else None
-        except ValueError:
-            parsed_id = None
-        if parsed_id is None or parsed_id.version != 4 or str(parsed_id) != pair_id:
-            raise ValueError("Invalid capture ID.")
+        if not isinstance(pair_id, str) or not RECORDING_ID.fullmatch(pair_id):
+            raise ValueError("Invalid recording name. Refresh the collector and capture both views again.")
 
         labels = body.get("labels")
         if not isinstance(labels, dict):
             raise ValueError("Pair labels are required.")
+        defective = labels.get("defective")
+        validation = labels.get("validation")
+        if not isinstance(defective, bool) or not isinstance(validation, bool):
+            raise ValueError("Defective and Validation set must each be checked or unchecked.")
+        color = labels.get("color")
+        if color is not None and color not in COLORS:
+            raise ValueError("Choose a valid color or leave it blank.")
         metadata = {
-            "schema_version": 1,
+            "schema_version": 2,
             "pair_id": pair_id,
             "source": self.source,
-            "piece_id": label_text(labels, "piece_id"),
-            "session": label_text(labels, "session"),
+            "condition": "defective" if defective else "good",
+            "split": "validation" if validation else "unassigned",
+            "color": color,
         }
-        for field, choices in LABELS.items():
-            value = labels.get(field)
-            if value not in choices:
-                raise ValueError(f"Choose a valid {field}.")
-            metadata[field] = value
-        defect = labels.get("defect_type")
-        if metadata["condition"] == "defective" and defect not in DEFECTS:
-            raise ValueError("Choose the defect type for a defective piece.")
-        metadata["defect_type"] = defect if metadata["condition"] == "defective" else None
 
         views = body.get("views")
         if not isinstance(views, dict) or views.keys() != VIEW_CAMERAS.keys():
@@ -233,11 +220,11 @@ class CollectorHandler(BaseHTTPRequestHandler):
             })
         elif url.path == "/api/frames":
             try:
-                views = collector.capture_pair()
+                pair = collector.capture_pair()
             except RuntimeError as exc:
                 self.json_response(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
                 return
-            self.json_response(HTTPStatus.OK, {"views": views})
+            self.json_response(HTTPStatus.OK, pair)
         else:
             self.json_response(HTTPStatus.NOT_FOUND, {"error": "Page not found."})
 
