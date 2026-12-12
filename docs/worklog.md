@@ -38,6 +38,18 @@ One entry per piece of work: who, what, what we found, what's next. Keep it shor
 - Next: connect Isaac Sim rollouts on Brev (and real `cell_api` picks once workspace/z-limit is settled) to the shared
   LeRobot v2.1 dataset and run the first GR00T N1.7 fine-tune.
 
+## 2026-12-12: OpenArm gripper and wrist lens in the sim (Joseph)
+- The real gripper is Enactic's OpenArm parallel-link gripper (Apache-2.0 CAD). `scripts/convert_openarm_gripper.py`
+  makes USD parts from it; `sim_ur3_kitting.py` builds it (adapter plate + motor + hand + two sliding fingers). See
+  [gripper.md](gripper.md). The CAD's motor-top-to-fingertip length (151 mm) vs `tool.yaml`'s 176 mm TCP implies a
+  ~25 mm adapter plate: to be measured on the real arm. CAD mass 0.73 kg vs `tool.yaml`'s unweighed 0.6 kg.
+- Sim `cam_wrist` now uses a Brown-Conrady distortion fitted to the real `cam1`; `--clean-fraction` mixes episodes with
+  nominal lighting/materials with randomized ones.
+- Sim data generation runs at ~10 s per 73-frame episode on the shared Brev L40S.
+- Known gaps before scaling up data (see the next entry once done): the three boxes' pose is not randomized, the 20
+  blocks are scattered flat (no real jumble), the grasp is a kinematic attach with no collision check on the fingers,
+  and nothing checks the lift automatically.
+
 ## 2026-12-12: keyboard teleop prepared (Joseph)
 - Added `scripts/keyboard_teleop.py` (Cartesian keyboard control through the cell's servo, plus recording keys),
   `scripts/ur_kinematics.py` and `scripts/check_kinematics.py`. See [teleop.md](teleop.md).

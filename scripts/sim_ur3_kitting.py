@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate simulated UR3 switchgear kitting episodes in Isaac Sim 6.2 / Isaac Lab 3.0.
 
-Spawns the UR3 arm (aligned 1:1 with `scripts/ur_kinematics.py`), multi-part Damiao parallel
-gripper with wrist camera mount, calibrated table/bins/Jetson/mast cell setup, and 20 rigid
+Spawns the UR3 arm (aligned 1:1 with `scripts/ur_kinematics.py`), multi-part OpenArm parallel-link
+gripper (CAD from enactic/openarm_description) with wrist camera mount, calibrated table/bins/Jetson/mast cell setup, and 20 rigid
 terminal blocks built from the official CAD models (`RS PRO 878-7496` & `Wieland WTN 4`),
 plus calibrated overhead (`cam2`) and wrist (`cam1`) RTX cameras.
 
@@ -42,6 +42,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--fps", type=int, default=15, help="Recording rate (Hz); must match cell_api (15).")
     parser.add_argument("--colors", nargs="+", default=["blue", "black", "beige"], help="Colors to cycle/sample.")
     parser.add_argument("--seed", type=int, default=42, help="RNG seed.")
+    parser.add_argument(
+        "--clean-fraction",
+        type=float,
+        default=0.20,
+        help="Fraction of episodes using nominal calibrated lighting/materials/clutter/optics (block poses & arm start stay randomized).",
+    )
     parser.add_argument("--cam2-full-sensor", action="store_true", help="Render cam2 at 640x640 full-sensor FOV.")
     parser.add_argument("--pose-check", action="store_true", help="Render live-cell reference pose and exit.")
     parser.add_argument("--save-debug-frames", action="store_true", help="Print frame stats per episode.")
@@ -147,15 +153,20 @@ def _overhead_cam_xyzw(cam_pos: np.ndarray, target: np.ndarray, roll_rad: float 
     return _R_to_xyzw(np.column_stack([right, down, fwd]))
 
 
-def _wrist_cam_xyzw(tilt_deg: float) -> tuple[float, float, float, float]:
+def _wrist_cam_xyzw(tilt_deg: float, roll_deg: float = 0.0) -> tuple[float, float, float, float]:
     """ROS camera orientation on wrist_3_link: +X_cam=-Y_flange, +Y_cam=+X_flange, tilted inward toward tool tips."""
     R0 = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
     t = math.radians(tilt_deg)
+    r = math.radians(roll_deg)
     Rx_t = np.array(
         [[1.0, 0.0, 0.0], [0.0, math.cos(t), -math.sin(t)], [0.0, math.sin(t), math.cos(t)]],
         dtype=np.float64,
     )
-    q = _R_to_xyzw(R0 @ Rx_t)
+    Rz_r = np.array(
+        [[math.cos(r), -math.sin(r), 0.0], [math.sin(r), math.cos(r), 0.0], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    q = _R_to_xyzw(R0 @ Rx_t @ Rz_r)
     return tuple(float(v) for v in q)
 
 
@@ -251,29 +262,43 @@ def _build_block_cfgs(layout: dict, assets_dir: Path) -> tuple[dict[str, RigidOb
     return rigid_objects, block_meta
 
 
-def _build_barrel_map(width: int, height: int, k1: float) -> tuple[np.ndarray, np.ndarray] | None:
-    """Precompute monotonic inverse-radial barrel remap (zero black borders, k1 > 0 bows edges out)."""
-    if abs(float(k1)) < 1e-6:
-        return None
-    u = np.arange(width, dtype=np.float32)[None, :]
-    v = np.arange(height, dtype=np.float32)[:, None]
-    half_w = 0.5 * float(width)
-    half_h = 0.5 * float(height)
-    x_n = (u - half_w) / half_w
-    y_n = (v - half_h) / half_w
-    r2 = x_n * x_n + y_n * y_n
-    r_max2 = 1.0 + (float(height) / float(width)) ** 2
-    scale = (1.0 + float(k1) * r2) / (1.0 + float(k1) * r_max2)
-    map_x = np.broadcast_to(half_w * (1.0 + x_n * scale), (height, width)).astype(np.float32)
-    map_y = np.broadcast_to(half_h + half_w * (y_n * scale), (height, width)).astype(np.float32)
+def _build_brown_conrady_map(
+    out_w: int,
+    out_h: int,
+    render_w: int,
+    render_h: int,
+    render_fl: float,
+    render_ap: float,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    k1: float,
+    k2: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build exact OpenCV Brown-Conrady distortion remap from wide pinhole (render_w x render_h) -> (out_w x out_h)."""
+    uu, vv = np.meshgrid(np.arange(out_w, dtype=np.float64), np.arange(out_h, dtype=np.float64))
+    xd = (uu - cx) / fx
+    yd = (vv - cy) / fy
+    rd = np.hypot(xd, yd)
+    r = rd.copy()
+    for _ in range(20):
+        r2 = r * r
+        f_val = r * (1.0 + k1 * r2 + k2 * r2 * r2) - rd
+        df_val = 1.0 + 3.0 * k1 * r2 + 5.0 * k2 * r2 * r2
+        r = np.clip(r - f_val / np.maximum(df_val, 0.1), 0.0, 2.5)
+    ratio = np.where(rd > 1e-12, r / np.maximum(rd, 1e-12), 1.0)
+    f_ren = (render_fl / render_ap) * float(render_w)
+    map_x = (f_ren * (xd * ratio) + 0.5 * float(render_w)).astype(np.float32)
+    map_y = (f_ren * (yd * ratio) + 0.5 * float(render_h)).astype(np.float32)
     return map_x, map_y
 
 
-def _apply_barrel_distortion(rgb: np.ndarray, barrel_map: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
-    """Apply precomputed radial barrel distortion to uint8 RGB image."""
-    if barrel_map is None:
+def _apply_wrist_distortion(rgb: np.ndarray, wrist_map: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
+    """Apply precomputed Brown-Conrady wrist lens distortion remap to uint8 RGB image."""
+    if wrist_map is None:
         return rgb
-    return cv2.remap(rgb, barrel_map[0], barrel_map[1], interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    return cv2.remap(rgb, wrist_map[0], wrist_map[1], interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
 def _ensure_scene_textures(tex_dir: Path) -> dict[str, Path]:
@@ -730,25 +755,88 @@ def _author_tapered_finger_mesh(stage, prim_path: str, is_left: bool) -> None:
     UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(mat)
 
 
-def _spawn_visual_gripper(stage, wrist_prim_path: str, wr_cfg: dict) -> tuple:
-    """Attach detailed Damiao gripper + wrist camera bracket under `wrist_3_link`."""
+# Visual finger state shared by `_spawn_visual_gripper` and `_set_gripper_visual`:
+# the slide of each finger from its closed pose is `half_width + slide_offset`, at height `z` on the flange axis.
+_GRIPPER_VIS = {"z": 0.0, "half_open": 0.0473, "half_closed": 0.0004, "slide_offset": 0.0}
+
+
+def _spawn_openarm_gripper(stage, grp_root: str, gcfg: dict, tool_offset_m: float) -> tuple:
+    """OpenArm parallel-link gripper (Enactic, Apache-2.0) from the USD parts made by
+    scripts/convert_openarm_gripper.py: adapter plate, motor, hand, two sliding fingers.
+
+    The parts are in the HAND frame (z = approach axis, y = opening axis). The hand's origin sits
+    `tool_offset_m - finger_tip_z` along the flange z axis, so the closed fingertips are at the cell's TCP; the motor's
+    top face then sits at `hand_z + motor_top_z` and an adapter plate fills the gap up to the UR3 flange (z = 0).
+    """
+    from pxr import Gf, UsdGeom
+
+    assets = Path(gcfg["assets_dir"])
+    info = json.loads((assets / "openarm_gripper.json").read_text())
+    hand_z = tool_offset_m - float(info["finger_tip_z_m"])
+    adapter_h = hand_z + float(info["motor_top_z_m"])  # flange face -> motor top face
+    if adapter_h < 0.0:
+        raise ValueError(
+            f"tool_offset_m {tool_offset_m} is shorter than the OpenArm gripper ({info['motor_top_to_tip_m']} m "
+            "motor top to fingertips): the motor would stick into the UR3 wrist"
+        )
+    if adapter_h > 0.0:
+        _spawn_static_cylinder(
+            f"{grp_root}/adapter", float(gcfg.get("adapter_radius_m", 0.032)), adapter_h, (0.0, 0.0, 0.5 * adapter_h),
+            (0.30, 0.31, 0.33), metallic=0.90, roughness=0.30,
+        )
+
+    body = UsdGeom.Xform.Define(stage, f"{grp_root}/body")
+    UsdGeom.Xformable(body).AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, hand_z))
+    for part in ("motor", "hand"):
+        xf = UsdGeom.Xform.Define(stage, f"{grp_root}/body/{part}")
+        xf.GetPrim().GetReferences().AddReference(str(assets / f"openarm_{part}.usd"))
+
+    ops = []
+    for side in ("left", "right"):
+        xf = UsdGeom.Xform.Define(stage, f"{grp_root}/finger_{side}")
+        ops.append(xf.AddTranslateOp())
+        mesh = UsdGeom.Xform.Define(stage, f"{grp_root}/finger_{side}/mesh")
+        mesh.GetPrim().GetReferences().AddReference(str(assets / f"openarm_finger_{side}.usd"))
+
+    _GRIPPER_VIS.update(
+        z=hand_z,
+        half_open=0.5 * float(gcfg.get("open_width_m", 0.0946)),
+        half_closed=0.5 * float(gcfg.get("closed_width_m", 0.0007)),
+        # the closed finger's inner face is at y = -closed_inner_y (just past the centre): slide from there
+        slide_offset=-float(info["finger_closed_inner_y_m"]),
+    )
+    ops[0].Set(Gf.Vec3d(0.0, _GRIPPER_VIS["half_open"] + _GRIPPER_VIS["slide_offset"], hand_z))
+    ops[1].Set(Gf.Vec3d(0.0, -(_GRIPPER_VIS["half_open"] + _GRIPPER_VIS["slide_offset"]), hand_z))
+    return ops[0], ops[1]
+
+
+def _spawn_visual_gripper(
+    stage, wrist_prim_path: str, wr_cfg: dict, layout: dict | None = None, tool_offset_m: float = 0.1773
+) -> tuple:
+    """Attach the gripper + wrist camera bracket under `wrist_3_link`.
+
+    `layout["gripper"]["model"] == "openarm_parallel_link"` uses the OpenArm CAD (the cell's real gripper);
+    otherwise the old hand-modelled Damiao placeholder is built.
+    """
     from pxr import Gf, UsdGeom
 
     grp_root = f"{wrist_prim_path}/gripper"
     UsdGeom.Xform.Define(stage, grp_root)
 
-    # Flange adapter + center matte-black body (tool flange is at z=0, tool +Z points toward TCP)
-    _spawn_static_cylinder(f"{grp_root}/collar", 0.032, 0.018, (0.0, 0.0, 0.009), (0.42, 0.44, 0.48), metallic=0.92, roughness=0.18)
-    _spawn_static_cuboid(f"{grp_root}/palm", (0.042, 0.064, 0.064), (0.0, 0.0, 0.052), (0.016, 0.018, 0.022), roughness=0.28, metallic=0.12, collide=False)
-
-    # Brushed-silver Damiao motor drum on +Y_flange (left in cam_wrist) and aluminum guide block on -Y_flange (right in cam_wrist)
-    _spawn_static_cylinder(f"{grp_root}/motor_drum", 0.026, 0.048, (0.0, 0.032, 0.054), (0.62, 0.64, 0.68), metallic=0.94, roughness=0.15)
-    _spawn_static_cuboid(f"{grp_root}/alu_block", (0.046, 0.030, 0.048), (0.0, -0.028, 0.060), (0.66, 0.68, 0.72), metallic=0.92, roughness=0.16, collide=False)
-
     # Sleek matte-black L-shaped wrist camera bracket along +X_flange; camera housing sits STRICTLY BEHIND cam_wrist!
     cam_pos = tuple(float(v) for v in wr_cfg["pos"])
     _spawn_static_cuboid(f"{grp_root}/cam_arm", (0.072, 0.026, 0.012), (0.054, 0.0, -0.002), (0.018, 0.019, 0.022), roughness=0.32, metallic=0.08, collide=False)
-    _spawn_static_cuboid(f"{grp_root}/cam_head", (0.026, 0.038, 0.018), (cam_pos[0], 0.0, cam_pos[2] - 0.016), (0.015, 0.016, 0.019), roughness=0.30, metallic=0.12, collide=False)
+    _spawn_static_cuboid(f"{grp_root}/cam_head", (0.026, 0.038, 0.018), (cam_pos[0], cam_pos[1], cam_pos[2] - 0.016), (0.015, 0.016, 0.019), roughness=0.30, metallic=0.12, collide=False)
+
+    gcfg = (layout or {}).get("gripper") or {}
+    if gcfg.get("model") == "openarm_parallel_link":
+        return _spawn_openarm_gripper(stage, grp_root, gcfg, tool_offset_m)
+
+    # --- placeholder: hand-modelled Damiao gripper (tool flange at z=0, tool +Z points toward TCP) ---
+    _spawn_static_cylinder(f"{grp_root}/collar", 0.032, 0.018, (0.0, 0.0, 0.009), (0.42, 0.44, 0.48), metallic=0.92, roughness=0.18)
+    _spawn_static_cuboid(f"{grp_root}/palm", (0.042, 0.064, 0.064), (0.0, 0.0, 0.052), (0.016, 0.018, 0.022), roughness=0.28, metallic=0.12, collide=False)
+    _spawn_static_cylinder(f"{grp_root}/motor_drum", 0.026, 0.048, (0.0, 0.032, 0.054), (0.62, 0.64, 0.68), metallic=0.94, roughness=0.15)
+    _spawn_static_cuboid(f"{grp_root}/alu_block", (0.046, 0.030, 0.048), (0.0, -0.028, 0.060), (0.66, 0.68, 0.72), metallic=0.92, roughness=0.16, collide=False)
 
     # Articulated tapered fingers translating along +-Y_flange
     left_xf = UsdGeom.Xform.Define(stage, f"{grp_root}/finger_left")
@@ -768,9 +856,11 @@ def _set_gripper_visual(left_op, right_op, grip_norm: float) -> None:
     """Update visual finger opening from normalized command `grip_norm` in [0 open .. 1 closed]."""
     from pxr import Gf
 
-    half_gap = 0.0473 * (1.0 - float(np.clip(grip_norm, 0.0, 1.0))) + 0.0004
-    left_op.Set(Gf.Vec3d(0.0, half_gap, 0.0))
-    right_op.Set(Gf.Vec3d(0.0, -half_gap, 0.0))
+    g = float(np.clip(grip_norm, 0.0, 1.0))
+    v = _GRIPPER_VIS
+    slide = v["half_open"] * (1.0 - g) + v["half_closed"] * g + v["slide_offset"]
+    left_op.Set(Gf.Vec3d(0.0, slide, v["z"]))
+    right_op.Set(Gf.Vec3d(0.0, -slide, v["z"]))
 
 
 def _spawn_overhead_rect_lights(stage, layout: dict) -> list[dict]:
@@ -1225,11 +1315,23 @@ def main() -> int:
     wr_cfg = layout["cam_wrist"]
     wr_w = int(wr_cfg["width"])
     wr_h = int(wr_cfg["height"])
+    wr_ren_w = int(wr_cfg.get("render_width", wr_w))
+    wr_ren_h = int(wr_cfg.get("render_height", wr_h))
     wr_fl = float(wr_cfg["focal_length"])
     wr_ap = float(wr_cfg.get("horizontal_aperture", 20.955))
-    wr_k1 = float(wr_cfg.get("barrel_k1", 0.0))
-    wr_k1_jitter = float(wr_cfg.get("barrel_k1_jitter", 0.0))
-    wr_rot = _wrist_cam_xyzw(float(wr_cfg.get("tilt_deg", 12.5)))
+    wr_fx = float(wr_cfg.get("fx", 330.0))
+    wr_fy = float(wr_cfg.get("fy", wr_fx))
+    wr_cx = float(wr_cfg.get("cx", 0.5 * wr_w))
+    wr_cy = float(wr_cfg.get("cy", 0.5 * wr_h))
+    wr_k1 = float(wr_cfg.get("k1", -0.295))
+    wr_k2 = float(wr_cfg.get("k2", 0.055))
+    wr_k1_jitter = float(wr_cfg.get("k1_jitter", 0.0))
+    wr_k2_jitter = float(wr_cfg.get("k2_jitter", 0.0))
+    wr_fx_jitter = float(wr_cfg.get("fx_jitter", 0.0))
+    wr_rot = _wrist_cam_xyzw(
+        float(wr_cfg.get("tilt_deg", 9.5)),
+        roll_deg=float(wr_cfg.get("roll_deg", 0.0)),
+    )
 
     light_cfg = layout.get("lighting", {})
     hdri_path = light_cfg.get("hdri_path")
@@ -1308,8 +1410,8 @@ def main() -> int:
         cam_wrist: CameraCfg = CameraCfg(
             prim_path="{ENV_REGEX_NS}/Robot/wrist_3_link/cam_wrist",
             update_period=0.0,
-            height=wr_h,
-            width=wr_w,
+            height=wr_ren_h,
+            width=wr_ren_w,
             data_types=["rgb"],
             renderer_cfg=IsaacRtxRendererCfg(),
             spawn=sim_utils.PinholeCameraCfg(
@@ -1347,7 +1449,7 @@ def main() -> int:
         clutter = _spawn_clutter_props(sim.stage, layout, textures)
 
         left_op, right_op = _spawn_visual_gripper(
-            sim.stage, "/World/envs/env_0/Robot/wrist_3_link", wr_cfg
+            sim.stage, "/World/envs/env_0/Robot/wrist_3_link", wr_cfg, layout, tool_offset_m
         )
 
         sim.reset()
@@ -1371,7 +1473,9 @@ def main() -> int:
             _randomize_lighting(sim.stage, rng, layout, rect_lights, fixed=True)
             _randomize_materials(sim.stage, rng, block_meta, layout, fixed=True)
             _randomize_clutter(sim.stage, rng, layout, clutter, fixed=True)
-            barrel_map = _build_barrel_map(wr_w, wr_h, wr_k1)
+            wrist_map = _build_brown_conrady_map(
+                wr_w, wr_h, wr_ren_w, wr_ren_h, wr_fl, wr_ap, wr_fx, wr_fy, wr_cx, wr_cy, wr_k1, wr_k2
+            )
             cam_overhead.set_world_poses(
                 positions=torch.tensor((ov_base_pos + env_origin)[None, :], dtype=torch.float32, device=sim.device),
                 orientations=torch.tensor(ov_q_xyzw[None, :], dtype=torch.float32, device=sim.device),
@@ -1399,7 +1503,7 @@ def main() -> int:
                 scene.update(sim_dt)
 
             rgb_ov = _extract_rgb(cam_overhead)
-            rgb_wr = _apply_barrel_distortion(_extract_rgb(cam_wrist), barrel_map)
+            rgb_wr = _apply_wrist_distortion(_extract_rgb(cam_wrist), wrist_map)
             cv2.imwrite(str(out_root / "cam_overhead.jpg"), cv2.cvtColor(rgb_ov, cv2.COLOR_RGB2BGR))
             cv2.imwrite(str(out_root / "cam_wrist.jpg"), cv2.cvtColor(rgb_wr, cv2.COLOR_RGB2BGR))
             print(
@@ -1411,24 +1515,40 @@ def main() -> int:
         generated = 0
         attempts = 0
         max_attempts = args_cli.num_episodes * 4
+        clean_frac = float(np.clip(args_cli.clean_fraction, 0.0, 1.0))
 
         while generated < args_cli.num_episodes and attempts < max_attempts:
             attempts += 1
             target_color = args_cli.colors[generated % len(args_cli.colors)]
+            is_clean = (clean_frac >= 1.0) or (
+                clean_frac > 0.0
+                and math.floor(generated * clean_frac + 1e-9) > math.floor((generated - 1) * clean_frac + 1e-9)
+            )
 
-            # Randomize HDRI/ceiling lighting, plastic roughness/albedo, clutter, distortion, & overhead jitter
-            _randomize_lighting(sim.stage, rng, layout, rect_lights, fixed=False)
-            _randomize_materials(sim.stage, rng, block_meta, layout, fixed=False)
-            _randomize_clutter(sim.stage, rng, layout, clutter, fixed=False)
-            k1_ep = max(0.0, wr_k1 + float(rng.uniform(-wr_k1_jitter, wr_k1_jitter)))
-            barrel_map = _build_barrel_map(wr_w, wr_h, k1_ep)
-            jitter_eye = ov_base_pos + env_origin + rng.uniform(-0.006, 0.006, size=3)
-            jitter_tgt = ov_base_tgt + env_origin + rng.uniform(-0.005, 0.005, size=3)
-            jitter_roll = float(rng.uniform(-0.015, 0.015))
-            jitter_q = _overhead_cam_xyzw(jitter_eye, jitter_tgt, roll_rad=jitter_roll)
+            # Randomize (or keep nominal for clean episodes) lighting, materials, clutter, optics & overhead jitter
+            _randomize_lighting(sim.stage, rng, layout, rect_lights, fixed=is_clean)
+            _randomize_materials(sim.stage, rng, block_meta, layout, fixed=is_clean)
+            _randomize_clutter(sim.stage, rng, layout, clutter, fixed=is_clean)
+            if is_clean:
+                wrist_map = _build_brown_conrady_map(
+                    wr_w, wr_h, wr_ren_w, wr_ren_h, wr_fl, wr_ap, wr_fx, wr_fy, wr_cx, wr_cy, wr_k1, wr_k2
+                )
+                ov_eye = ov_base_pos + env_origin
+                ov_q = ov_q_xyzw
+            else:
+                k1_ep = float(np.clip(wr_k1 + rng.uniform(-wr_k1_jitter, wr_k1_jitter), -0.385, -0.25))
+                k2_ep = float(np.clip(wr_k2 + rng.uniform(-wr_k2_jitter, wr_k2_jitter), 0.068, 0.098))
+                fx_ep = wr_fx + float(rng.uniform(-wr_fx_jitter, wr_fx_jitter))
+                fy_ep = wr_fy * (fx_ep / wr_fx)
+                wrist_map = _build_brown_conrady_map(
+                    wr_w, wr_h, wr_ren_w, wr_ren_h, wr_fl, wr_ap, fx_ep, fy_ep, wr_cx, wr_cy, k1_ep, k2_ep
+                )
+                ov_eye = ov_base_pos + env_origin + rng.uniform(-0.006, 0.006, size=3)
+                ov_tgt = ov_base_tgt + env_origin + rng.uniform(-0.005, 0.005, size=3)
+                ov_q = _overhead_cam_xyzw(ov_eye, ov_tgt, roll_rad=float(rng.uniform(-0.015, 0.015)))
             cam_overhead.set_world_poses(
-                positions=torch.tensor(jitter_eye[None, :], dtype=torch.float32, device=sim.device),
-                orientations=torch.tensor(jitter_q[None, :], dtype=torch.float32, device=sim.device),
+                positions=torch.tensor(ov_eye[None, :], dtype=torch.float32, device=sim.device),
+                orientations=torch.tensor(ov_q[None, :], dtype=torch.float32, device=sim.device),
                 convention="ros",
             )
 
@@ -1521,7 +1641,7 @@ def main() -> int:
                 states_g.append(float(g_cmd))
 
                 rgb_ov = _extract_rgb(cam_overhead)
-                rgb_wr = _apply_barrel_distortion(_extract_rgb(cam_wrist), barrel_map)
+                rgb_wr = _apply_wrist_distortion(_extract_rgb(cam_wrist), wrist_map)
                 cv2.imwrite(str(ov_dir / f"{frame_idx:06d}.jpg"), cv2.cvtColor(rgb_ov, cv2.COLOR_RGB2BGR))
                 cv2.imwrite(str(wr_dir / f"{frame_idx:06d}.jpg"), cv2.cvtColor(rgb_wr, cv2.COLOR_RGB2BGR))
 
@@ -1546,6 +1666,7 @@ def main() -> int:
                         "target_block": block_meta[target_idx]["name"],
                         "target_variant": block_meta[target_idx]["variant"],
                         "target_defect": block_meta[target_idx]["defect"],
+                        "visual_dr": "clean" if is_clean else "randomized",
                         "ik_max_err_m": round(ik_err, 5),
                     },
                     indent=2,
@@ -1554,7 +1675,7 @@ def main() -> int:
             )
             print(
                 f"[OK] ep_{generated:04d}: {len(traj)} frames @ {fps} Hz | {task_str!r} "
-                f"(variant={block_meta[target_idx]['variant']}, ik_err={ik_err * 1000:.2f} mm)"
+                f"(variant={block_meta[target_idx]['variant']}, visual_dr={'clean' if is_clean else 'randomized'}, ik_err={ik_err * 1000:.2f} mm)"
             )
             generated += 1
 
