@@ -231,6 +231,11 @@ CLAUDE.local.md
 captures/
 *.jpg
 
+# Local EfficientAD environment and training downloads
+/.venv-baselines/
+/pre_trained/
+/datasets/imagenette/
+
 # Forgis Cloud Storage service-account key
 team_key.json
 gcloud_key.json

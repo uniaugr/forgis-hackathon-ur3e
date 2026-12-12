@@ -38,6 +38,10 @@ uv run python scripts/camera_view.py --height 360            # smaller window fo
 | **`r`** | Reset peak sharpness counter |
 | **`q`** or **`Esc`** | Quit |
 
+## Terminal block defect inspection
+
+The [defect baseline guide](docs/defect-baselines.md) covers inspecting saved front and back images with an OpenCV atlas, EfficientAD, or both. It includes data preparation, calibration, training and CLI examples.
+
 ## Episode recording
 
 Run these commands from the repo root. The recording scripts use `CELL_TOKEN`
