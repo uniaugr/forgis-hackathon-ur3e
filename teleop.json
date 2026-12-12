@@ -8,6 +8,6 @@
   "sign_scale": {"shoulder_pan": -1.0, "shoulder_lift": -1.0, "elbow_flex": -1.0, "wrist_flex": -1.0, "wrist_roll": -1.0},
   "gripper": {"close_above": 0.6, "open_below": 0.4, "invert": true},
   "singularity_margin": {"elbow_deg": 15, "shoulder_m": 0.1},
-  "floor_z_m": 0.005,
+  "floor_z_m": 0.007,
   "leader_offset": {"black": {"shoulder_pan": -1.4925, "shoulder_lift": -1.5503, "elbow_flex": -1.4035, "wrist_flex": -1.4593}}
 }
