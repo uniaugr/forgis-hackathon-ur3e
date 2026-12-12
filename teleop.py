@@ -4,7 +4,7 @@
 Joint-to-joint with the tool pitch locked, engaged by a clutch: only the leader's motion while engaged is copied.
 
     uv run python teleop.py --dry       # no servo: leader angles -> UR targets (state() read-only if reachable)
-    uv run python teleop.py             # teleop: space engage/disengage, q quit
+    uv run python teleop.py             # teleop: space engage/disengage, c save the leader's shape, q quit
     uv run python teleop.py selftest    # assert-based checks of the pure logic, no hardware
 
 Knobs in teleop.json; CELL_TOKEN from the environment or .env. Someone stays at the e-stop for every non-dry run.
@@ -34,7 +34,10 @@ ROOT = Path(__file__).resolve().parent
 CALIBRATION_DIR = Path.home() / ".cache/huggingface/lerobot/calibration/teleoperators/so_leader"
 MOTORS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")  # ids 1-6
 HOMING_OFFSET, PRESENT_POSITION = 31, 56  # STS3215 registers, 2 bytes each
+OPERATING_MODE, TORQUE_ENABLE, GOAL_POSITION, GOAL_SPEED = 33, 40, 42, 46  # 1, 1, 2, 2 bytes
+MATCH_SPEED, MATCH_TOL = 400, math.radians(2)  # the leader moving itself: steps/s (~35 deg/s); done within
 BASE, SHOULDER, ELBOW, WRIST1, WRIST2, WRIST3 = range(6)  # the UR's capabilities()["joint_names"] order
+SHAPE = {"shoulder_pan": BASE, "shoulder_lift": SHOULDER, "elbow_flex": ELBOW, "wrist_flex": WRIST1}  # matched
 A2, A3, D5 = -0.24355, -0.2132, 0.08535  # UR3e DH (m)
 
 
@@ -68,11 +71,28 @@ def joint_rad(raw: float, cal: dict) -> float:
     return -rad if cal["drive_mode"] == 1 else rad
 
 
+def joint_raw(rad: float, cal: dict) -> int:
+    """joint_rad's inverse in servo ticks, clamped to the calibrated range."""
+    rad = -rad if cal["drive_mode"] == 1 else rad
+    raw = round((cal["range_min"] + cal["range_max"]) / 2 + math.degrees(rad) * 4095 / 360)
+    return min(cal["range_max"], max(cal["range_min"], raw))
+
+
 def gripper_01(raw: float, cal: dict) -> float:
     """lerobot's RANGE_0_100 mode as 0..1, inverted for drive_mode 1."""
     lo, hi = cal["range_min"], cal["range_max"]
     g = (min(hi, max(lo, raw)) - lo) / (hi - lo)
     return 1 - g if cal["drive_mode"] == 1 else g
+
+
+def shape_offsets(q: list[float], L: dict, s: dict) -> dict:
+    """With the leader posed like the UR: per SHAPE motor, the UR angle minus the leader's, signed as in s."""
+    return {m: q[j] - math.copysign(1, s[m]) * L[m] for m, j in SHAPE.items()}
+
+
+def leader_shape(q: list[float], off: dict, s: dict) -> dict:
+    """The leader angles that pose it like the UR at q (shape_offsets' inverse)."""
+    return {m: math.copysign(1, s[m]) * (q[j] - off[m]) for m, j in SHAPE.items()}
 
 
 def wrap(a: float) -> float:
@@ -124,6 +144,16 @@ def singularity(prev: list[float], new: list[float], margin: dict) -> str | None
     return None
 
 
+def guarded_step(prev: list[float], target: list[float], max_step: float, margin: dict) -> tuple[list[float], str | None]:
+    """The clamped step towards target and the singularity it is held off from (None). A hold keeps shoulder,
+    elbow and wrist1 (pitch exact); base and wrist3 still follow, they don't change |det J|."""
+    step = clamp_step(prev, target, max_step)
+    near = singularity(prev, step, margin)
+    if near:
+        step = clamp_step(prev, [target[i] if i in (BASE, WRIST3) else p for i, p in enumerate(prev)], max_step)
+    return step, near
+
+
 def gripper_want(g: float, state: str | None, close_above: float, open_below: float) -> str | None:
     """Hysteresis: "close" above close_above, "open" below open_below, else state unchanged (None: unknown)."""
     if g > close_above:
@@ -170,6 +200,55 @@ class Leader:
         angles["wrist_roll"] = self.roll
         return angles, gripper_01(raw["gripper"], self.cal["gripper"])
 
+    def _write(self, m: str, addr: int, value: int) -> None:
+        write = self.ph.write1ByteTxRx if addr == TORQUE_ENABLE else self.ph.write2ByteTxRx
+        res, _ = write(self.port, self.cal[m]["id"], addr, value)
+        if res != scs.COMM_SUCCESS:
+            raise LeaderError(f"leader {m}: {self.ph.getTxRxResult(res)}")
+
+    def move_to(self, target: dict) -> dict:
+        """Drives these motors to target (rad, as read() gives them) at MATCH_SPEED, then switches their torque
+        off again so the leader is free in the hand. Returns how far each ended from target (rad): more than
+        MATCH_TOL where the target is outside the calibrated range or a hand held the leader back."""
+        goal = {m: joint_raw(target[m], self.cal[m]) for m in target}
+        reach = {m: joint_rad(goal[m], self.cal[m]) for m in target}
+        L, _ = self.read()
+        if all(abs(L[m] - reach[m]) <= MATCH_TOL for m in target):
+            return {m: L[m] - target[m] for m in target}
+        for m in target:
+            mode, res, _ = self.ph.read1ByteTxRx(self.port, self.cal[m]["id"], OPERATING_MODE)
+            if res != scs.COMM_SUCCESS or mode != 0:
+                raise LeaderError(f"leader {m} not in position mode ({mode}): not moving it")
+        steps = max(abs(goal[m] - self.sync.getData(self.cal[m]["id"], PRESENT_POSITION, 2)) for m in target)
+        try:
+            for m in target:  # torque on holding where it is, then the goals at MATCH_SPEED: no jump
+                self._write(m, GOAL_POSITION, self.sync.getData(self.cal[m]["id"], PRESENT_POSITION, 2))
+                self._write(m, TORQUE_ENABLE, 1)
+                self._write(m, GOAL_SPEED, MATCH_SPEED)
+            for m in target:
+                self._write(m, GOAL_POSITION, goal[m])
+            deadline = time.monotonic() + steps / MATCH_SPEED + 1
+            while time.monotonic() < deadline:
+                L, _ = self.read()
+                if all(abs(L[m] - reach[m]) <= MATCH_TOL for m in target):
+                    break
+                time.sleep(0.02)
+        finally:
+            stuck = []
+            for m in target:
+                for _ in range(3):
+                    try:
+                        self._write(m, TORQUE_ENABLE, 0)
+                        break
+                    except Exception:  # LeaderError, or the port gone (OSError)
+                        pass
+                else:
+                    stuck.append(m)
+            if stuck:
+                raise LeaderError(f"leader torque still on ({', '.join(stuck)}): power-cycle the leader")
+        L, _ = self.read()
+        return {m: L[m] - target[m] for m in target}
+
     def close(self) -> None:
         self.port.closePort()
 
@@ -210,11 +289,23 @@ def open_cell(host: str, dry: bool) -> Cell | None:
     return cell
 
 
+def ur_joints(cell: Cell | None) -> list[float]:
+    q = cell.state()["position"] if cell else [0.0] * 6
+    if any(math.isnan(v) for v in q):
+        raise CellError(f"no joint position in state(): {q}")
+    return q
+
+
+def save_offsets(path: Path, leader_id: str, off: dict) -> None:
+    """Into the config file under leader_offset.<leader_id>, keeping its one-key-per-line layout."""
+    cfg = json.loads(path.read_text())
+    cfg.setdefault("leader_offset", {})[leader_id] = {m: round(v, 4) for m, v in off.items()}
+    path.write_text("{\n" + ",\n".join(f"  {json.dumps(k)}: {json.dumps(v)}" for k, v in cfg.items()) + "\n}\n")
+
+
 def engage(cell: Cell | None, dry: bool, lookahead_s: float) -> list[float]:
     """The UR joints to clutch onto (q0). Not dry: the servo started, its first batch holding q0."""
-    q0 = cell.state()["position"] if cell else [0.0] * 6
-    if any(math.isnan(v) for v in q0):
-        raise CellError(f"no joint position in state(): {q0}")
+    q0 = ur_joints(cell)
     if not dry:
         cell.servo_start()
         cell.servo([lookahead_s], [q0])
@@ -250,12 +341,13 @@ def gripper_loop(cell: Cell, gcfg: dict, feed: dict) -> None:
         time.sleep(0.02)
 
 
-def teleop(cfg: dict, dry: bool) -> None:
+def teleop(cfg: dict, dry: bool, path: Path) -> None:
     cell = open_cell(cfg["host"], dry)
     leader = Leader(cfg["port"], json.loads((CALIBRATION_DIR / f"{cfg['leader_id']}.json").read_text()))
     dt, s, gcfg, lookahead_s = 1 / cfg["rate_hz"], cfg["sign_scale"], cfg["gripper"], cfg["lookahead_s"]
     max_step = cfg["max_speed_rad_s"] * dt
     feed = {"g": None}  # the gripper thread's input
+    off = cfg.get("leader_offset", {}).get(cfg["leader_id"])  # None: no shape matching on engage
     if not dry:
         threading.Thread(target=gripper_loop, args=(cell, gcfg, feed), daemon=True).start()
     engaged, dry_grip, last_err, overruns, last_warn, held = False, None, "", 0, 0.0, None
@@ -265,7 +357,9 @@ def teleop(cfg: dict, dry: bool) -> None:
     )
     if dry:
         say("DRY RUN, no servo. leader: pan lift elbow wflex roll (deg), g | UR: base shoulder elbow w1 w2 w3 (deg)")
-    say("space: engage/disengage, q: quit")
+    say("space: engage/disengage, c: save the leader's pose as the UR's shape, q: quit")
+    if not off:
+        say(f"no shape saved for leader {cfg['leader_id']}: pose it like the UR and press c, or engages won't match")
     try:
         with keypresses() as key:
             next_tick = time.monotonic()
@@ -283,17 +377,32 @@ def teleop(cfg: dict, dry: bool) -> None:
                         engaged = False
                         disengage(cell, dry, feed)
                     elif k == " ":
+                        if off and cell:  # the leader into the UR's shape first; the UR holds still (no servo yet)
+                            say("posing the leader like the UR (hands off it)...")
+                            miss = leader.move_to(leader_shape(ur_joints(cell), off, s))
+                            far = [f"{m} {math.degrees(d):+.0f}" for m, d in miss.items() if abs(d) > 2 * MATCH_TOL]
+                            if far:
+                                say(f"leader short of the UR's shape (deg): {', '.join(far)}")
+                            L, _ = leader.read()
+                            t0 = time.perf_counter()  # the match's seconds aren't a late tick
+                        say("starting the servo...")
                         q0, L0 = engage(cell, dry, lookahead_s), L
                         prev, engaged, dry_grip, held = q0, True, None, None
                         say("engaged")
+                    elif k == "c" and not engaged:
+                        if cell:
+                            off = shape_offsets(ur_joints(cell), L, s)
+                            save_offsets(path, cfg["leader_id"], off)
+                            say(f"shape saved to {path.name}: from now on engaging first poses the leader like the UR")
+                            t0 = time.perf_counter()  # the cell read and the file write aren't a late tick
+                        else:
+                            say("c needs the cell: no UR pose to match")
                     if engaged:
-                        step = clamp_step(prev, map_target(q0, {m: L[m] - L0[m] for m in L}, s), max_step)
-                        near = singularity(prev, step, cfg["singularity_margin"])
+                        target = map_target(q0, {m: L[m] - L0[m] for m in L}, s)
+                        prev, near = guarded_step(prev, target, max_step, cfg["singularity_margin"])
                         if near != held:  # once per change
                             say(f"holding, {near}: move the leader back" if near else "moving again")
                             held = near
-                        if not near:  # holding stops the whole arm: the pitch lock and the direction stay exact
-                            prev = step
                         if not dry:
                             cell.servo([lookahead_s], [prev])
                         feed["g"] = g
@@ -333,10 +442,16 @@ def teleop(cfg: dict, dry: bool) -> None:
 def selftest() -> None:
     """Assert-based checks of the pure logic: no leader, no cell."""
     rng = random.Random(0)
-    s = {"shoulder_pan": 1.0, "shoulder_lift": -1.0, "elbow_flex": 0.8, "wrist_roll": -1.0}
+    s = {"shoulder_pan": 1.0, "shoulder_lift": -1.0, "elbow_flex": 0.8, "wrist_flex": -1.0, "wrist_roll": -1.0}
     q0 = [0.3, -1.4, 1.2, -1.37, -1.57, 0.5]
     p0 = q0[SHOULDER] + q0[ELBOW] + q0[WRIST1]
     assert map_target(q0, dict.fromkeys(s, 0.0), s) == q0, "engage must not jump"
+    L = {"shoulder_pan": 0.2, "shoulder_lift": -1.8, "elbow_flex": 1.5, "wrist_flex": 1.4, "wrist_roll": 3.0}
+    off = shape_offsets(q0, L, s)
+    shape = leader_shape(q0, off, s)
+    assert all(math.isclose(shape[m], L[m]) for m in SHAPE), "the saved pose comes back"
+    q1 = [v + 0.1 for v in q0]
+    assert all(math.isclose(leader_shape(q1, off, s)[m] - L[m], math.copysign(0.1, s[m])) for m in SHAPE)
     for _ in range(1000):
         prev = map_target(q0, {k: rng.uniform(-1, 1) for k in s}, s)
         t = map_target(q0, {k: rng.uniform(-1, 1) for k in s}, s)
@@ -360,6 +475,9 @@ def selftest() -> None:
     assert singularity(elbow(-0.10), elbow(-0.05), margin).startswith("elbow"), "deeper"
     assert singularity(elbow(-0.02), elbow(0.03), margin).startswith("elbow"), "across"
     assert singularity(q0, [v + 0.01 for v in q0], margin) is None
+    held = elbow(-0.20)  # inside the margin, the target deeper
+    step, near = guarded_step(held, [0.2, -1.0, -0.15, -1.0, 1.5, -0.2], 0.02, margin)
+    assert near and step[1:4] == held[1:4] and math.isclose(step[0], 0.02) and math.isclose(step[5], -0.02), step
     small = [v + 0.01 for v in q0]
     assert clamp_step(q0, small, 0.02) == small, "small steps pass unchanged"
 
@@ -378,6 +496,9 @@ def selftest() -> None:
     assert joint_rad(2072.5, lift) == 0  # the middle of the calibrated range
     assert math.isclose(joint_rad(2072.5 + 4095 / 4, lift), math.pi / 2)
     assert math.isclose(joint_rad(3000, {**lift, "drive_mode": 1}), -joint_rad(3000, lift))
+    for cal in (lift, {**lift, "drive_mode": 1}):
+        assert all(joint_raw(joint_rad(r, cal), cal) == r for r in range(866, 3280)), "joint_raw inverts"
+        assert {joint_raw(v, cal) for v in (-10.0, 10.0)} == {866, 3279}, "clamped to the calibrated range"
     grip = {"drive_mode": 0, "range_min": 2030, "range_max": 3314}  # leader_mosaico_01
     assert [gripper_01(r, grip) for r in (2030, 2672, 3314, 5000, 0)] == [0, 0.5, 1, 1, 0]
     assert gripper_01(2030, {**grip, "drive_mode": 1}) == 1
@@ -399,9 +520,9 @@ def main() -> None:
     cfg["port"] = a.port or cfg["port"]
     cfg["leader_id"] = a.leader_id or cfg["leader_id"]
     try:
-        teleop(cfg, a.dry)
+        teleop(cfg, a.dry, a.config)
     except KeyboardInterrupt:  # Ctrl-C: teleop() already stopped the servo and closed the port
-        pass
+        say("stopped by Ctrl-C")
 
 
 if __name__ == "__main__":

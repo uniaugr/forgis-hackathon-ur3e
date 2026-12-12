@@ -78,9 +78,17 @@ a3·cos(shoulder + elbow) + d5·sin(shoulder + elbow + wrist1), the wrist's hori
 the shoulder offset (checked against a numeric Jacobian). wrist2 is held, so only two are reachable: the elbow straight
 (|sin(elbow)| < sin(`singularity_margin.elbow_deg`), default 15°; the cell's elbow limit is 0, i.e. straight) and the
 wrist over the base (|reach| < `singularity_margin.shoulder_m`, default 0.1 m). A clamped step that ends deeper inside
-either margin, or across the singularity, is dropped: the whole arm holds (pitch and direction stay exact) and keeps
+either margin, or across the singularity, is dropped: shoulder, elbow and wrist1 hold (pitch exact) while base and wrist3, which don't change |det J|, still follow; it keeps
 being servoed; moving out of a margin is always allowed. The servo is joint space, so no IK can blow up near a
 singularity; the hold keeps the arm and the recorded demos clear of poses a Cartesian controller can't use.
+
+**Shape matching on engage**: the feel depends on the two arms having the same shape far more than on their link
+lengths (same shape: tip directions within ~8°, 14° folded; 45° of elbow apart: ~35°). Once per leader, posed by eye
+like the UR, `c` saves `leader_offset.<leader_id>` = UR angle − sign·leader angle for pan, lift, elbow, wrist_flex
+(wrist1; `sign_scale.wrist_flex` −1, the same URDF axis as lift and elbow). Then every Space, before `servo_start`:
+the leader's motors get goal = present, torque on, `Goal_Speed` 400 steps/s, goal = the UR's shape (clamped to the
+calibrated range); within 2° or at the deadline, torque off (also on Ctrl-C), and the clutch engages from there.
+wrist_roll and the gripper aren't moved. The UR never moves for this. A dry run with the cell reachable does it too.
 
 ## Loop & timing
 
@@ -171,7 +179,8 @@ Instructions from the user:
 
 - Later decisions: `drive_mode` 1 negates joints as written above, although lerobot's DEGREES mode doesn't (all
   current `so_leader` files have `drive_mode` 0, so no difference today); no smoothing; gripper syncs on engage;
-  the arm holds at a margin from the elbow and shoulder singularities (asked for after the first live runs).
+  the arm holds at a margin from the elbow and shoulder singularities (asked for after the first live runs);
+  every engage first moves the leader (not the UR) into the UR's shape, from offsets saved once with `c`.
 
 Done so far:
 - Branch `feat/teleop-leader` created.

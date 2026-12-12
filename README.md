@@ -60,10 +60,13 @@ uv run python teleop.py selftest   # checks of the pure logic, no hardware
 | Key | Effect |
 |---|---|
 | **Space** | Engage (the arm follows the leader from here) / disengage (the arm stops where it is) |
+| **`c`** | While disengaged, with the leader posed by eye like the UR: saves that shape (`leader_offset` in `teleop.json`) |
 | **`q`** or Ctrl-C | Disengage and quit |
 
 Leader `shoulder_pan`, `shoulder_lift`, `elbow_flex` and `wrist_roll` drive UR base, shoulder, elbow and wrist3; wrist1
 keeps the tool pitch, wrist2 is held, the leader's `wrist_flex` is unused. The gripper closes above
-`gripper.close_above` and opens below `gripper.open_below`. The arm holds ("holding, elbow ..." / "shoulder ...")
-rather than step closer to a singularity; move the leader back and it follows again. Knobs in `teleop.json`: `rate_hz`, `lookahead_s` (0.15 for Wi-Fi;
-~0.06 on Ethernet), `max_speed_rad_s`, `sign_scale`, `gripper`, `singularity_margin`; `--port`, `--leader-id`, `--config` override the file.
+`gripper.close_above` and opens below `gripper.open_below`. The arm holds ("holding, elbow ..." / "shoulder ...";
+base and wrist3 still follow pan and roll) rather than step closer to a singularity; move the leader back and it follows again. Once a shape is saved (`c`),
+every Space first drives the leader's own motors (slowly, ~35°/s) into the UR's current shape, pan to wrist_flex,
+then switches them off: the UR never moves for this. Knobs in `teleop.json`: `rate_hz`, `lookahead_s` (0.15 for Wi-Fi;
+~0.06 on Ethernet), `max_speed_rad_s`, `sign_scale` (its `wrist_flex` only for shape matching), `gripper`, `singularity_margin`; `--port`, `--leader-id`, `--config` override the file.

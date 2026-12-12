@@ -1,11 +1,12 @@
 {
-  "host": "192.168.252.40",
+  "host": "192.168.0.30",
   "port": "/dev/tty.usbmodem5B610343691",
   "leader_id": "black",
-  "rate_hz": 10,
-  "lookahead_s": 0.15,
+  "rate_hz": 50,
+  "lookahead_s": 0.06,
   "max_speed_rad_s": 0.3,
-  "sign_scale": {"shoulder_pan": -1.0, "shoulder_lift": -1.0, "elbow_flex": -1.0, "wrist_roll": -1.0},
+  "sign_scale": {"shoulder_pan": -1.0, "shoulder_lift": -1.0, "elbow_flex": -1.0, "wrist_flex": -1.0, "wrist_roll": -1.0},
   "gripper": {"close_above": 0.6, "open_below": 0.4, "invert": true},
-  "singularity_margin": {"elbow_deg": 15, "shoulder_m": 0.1}
+  "singularity_margin": {"elbow_deg": 15, "shoulder_m": 0.1},
+  "leader_offset": {"black": {"shoulder_pan": -1.4925, "shoulder_lift": -1.5503, "elbow_flex": -1.4035, "wrist_flex": -1.4593}}
 }
