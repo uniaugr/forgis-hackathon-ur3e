@@ -1,0 +1,291 @@
+{
+  "home_joints_deg": [
+    -19.77,
+    -101.22,
+    -62.98,
+    -105.79,
+    90.0,
+    -1.45
+  ],
+  "live_check_joints_deg": [
+    -22.73,
+    -117.37,
+    -61.31,
+    -88.93,
+    87.67,
+    -4.49
+  ],
+  "tool_offset_m": 0.1773,
+  "table_z": 0.0,
+  "table": {
+    "center": [
+      0.18,
+      -0.25,
+      0.0
+    ],
+    "size": [
+      0.8,
+      0.8,
+      0.02
+    ],
+    "color": [
+      0.76,
+      0.78,
+      0.8
+    ]
+  },
+  "source_crate": {
+    "center": [
+      0.36,
+      -0.245,
+      0.0
+    ],
+    "inner_size": [
+      0.236,
+      0.336,
+      0.115
+    ],
+    "wall_thickness": 0.008,
+    "floor_thickness": 0.012,
+    "rim_width": 0.016,
+    "rim_height": 0.014,
+    "color": [
+      0.18,
+      0.19,
+      0.21
+    ]
+  },
+  "kit_bin": {
+    "center": [
+      0.155,
+      -0.34,
+      0.0
+    ],
+    "inner_size": [
+      0.097,
+      0.152,
+      0.072
+    ],
+    "wall_thickness": 0.004,
+    "floor_thickness": 0.005,
+    "color": [
+      0.008,
+      0.17,
+      0.038
+    ]
+  },
+  "reject_bin": {
+    "center": [
+      0.162,
+      -0.145,
+      0.0
+    ],
+    "inner_size": [
+      0.09,
+      0.098,
+      0.065
+    ],
+    "wall_thickness": 0.004,
+    "floor_thickness": 0.005,
+    "color": [
+      0.014,
+      0.055,
+      0.28
+    ]
+  },
+  "props": {
+    "jetson": {
+      "center": [
+        0.278,
+        0.045,
+        0.0
+      ],
+      "yaw_deg": 25.0
+    },
+    "camera_mast": {
+      "pos": [
+        0.605,
+        -0.272,
+        0.0
+      ],
+      "size": [
+        0.036,
+        0.036,
+        0.66
+      ]
+    }
+  },
+  "blocks": {
+    "assets_dir": "/workspace/assets/blocks",
+    "roster": {
+      "rs878_blue": 1,
+      "rs878_black": 2,
+      "rs878_black_missing_screw": 2,
+      "wtn4_beige": 2,
+      "wtn4_beige_missing_screw": 2
+    },
+    "lift_target": [
+      0.26,
+      -0.22,
+      0.21
+    ],
+    "max_reach_r": 0.48
+  },
+  "textures_dir": "/workspace/assets/textures",
+  "lighting": {
+    "hdri_path": "/isaac-sim/extscache/omni.kit.widget.material_preview-1.1.4+107.3/data/photo_studio_01_4k.hdr",
+    "dome_intensity_range": [
+      700.0,
+      1050.0
+    ],
+    "dome_intensity_fixed": 850.0,
+    "rect_intensity_range": [
+      1800.0,
+      3600.0
+    ],
+    "rect_intensity_fixed": 2600.0,
+    "distant_intensity_range": [
+      300.0,
+      650.0
+    ],
+    "distant_intensity_fixed": 450.0
+  },
+  "clutter": {
+    "enabled": true,
+    "num_props": 6
+  },
+  "cam_overhead": {
+    "pos": [
+      0.529,
+      -0.279,
+      0.765
+    ],
+    "target": [
+      0.319,
+      -0.252,
+      0.0
+    ],
+    "width": 640,
+    "height": 480,
+    "focal_length": 26.83,
+    "horizontal_aperture": 20.955,
+    "full_sensor_width": 640,
+    "full_sensor_height": 640,
+    "full_sensor_focal_length": 21.16
+  },
+  "cam_wrist": {
+    "pos": [
+      0.088,
+      -0.004,
+      0.012
+    ],
+    "tilt_deg": 11.2,
+    "roll_deg": -1.4,
+    "width": 640,
+    "height": 360,
+    "render_width": 1280,
+    "render_height": 720,
+    "focal_length": 5.0,
+    "horizontal_aperture": 20.955,
+    "fx": 365.0,
+    "fy": 365.0,
+    "cx": 320.0,
+    "cy": 180.0,
+    "k1": -0.355,
+    "k2": 0.082,
+    "k1_jitter": 0.025,
+    "k2_jitter": 0.008,
+    "fx_jitter": 8.0
+  },
+  "gripper": {
+    "model": "openarm_parallel_link",
+    "assets_dir": "/workspace/assets/openarm",
+    "open_width_m": 0.0946,
+    "closed_width_m": 0.0007,
+    "adapter_radius_m": 0.032,
+    "_note": "OpenArm parallel-link gripper (Enactic, Apache-2.0). Parts made by scripts/convert_openarm_gripper.py. The adapter plate between the UR3 flange and the motor is derived: tool_offset_m - 0.1511 m (motor top to fingertips)."
+  },
+  "randomization": {
+    "_note": "Per-episode pose jitter of the three bins around their calibrated pose; a draw is rejected if two bins would come closer than box_min_gap_m.",
+    "box_pos_jitter_m": {
+      "source_crate": 0.01,
+      "kit_bin": 0.01,
+      "reject_bin": 0.01
+    },
+    "box_yaw_jitter_deg": {
+      "source_crate": 6.0,
+      "kit_bin": 8.0,
+      "reject_bin": 8.0
+    },
+    "box_min_gap_m": 0.004
+  },
+  "jumble": {
+    "_note": "Blocks are released on a jittered grid above the crate floor and physics settles them into a pile.",
+    "grid": [
+      4,
+      6
+    ],
+    "layers": 1,
+    "layer_pitch_m": 0.04,
+    "tilt_deg_sigma": 5.0,
+    "wall_margin_m": 0.03,
+    "settle_max_steps": 480,
+    "settle_lin_vel_mps": 0.02,
+    "settle_ang_vel_radps": 0.6,
+    "settle_hold_steps": 12,
+    "max_redrops": 3,
+    "upper_layer_fraction": 0.0,
+    "upper_bias_colors": [
+      "beige"
+    ]
+  },
+  "grasp": {
+    "_note": "Gripper-vs-pile collision check (OpenArm CAD boxes). Target rule: nearest feasible block of the asked colour to the start point.",
+    "finger_margin_m": 0.0015,
+    "max_tilt_deg": 12.0,
+    "max_yaw_misalign_deg": 6.0,
+    "yaw_jitter_rad": 0.03,
+    "shift_m": 0.015
+  },
+  "start": {
+    "_note": "Episodes start with the tool above the middle of the source crate (nominal position), pointing down.",
+    "z_m": 0.17,
+    "xy_jitter_m": 0.01,
+    "z_jitter_m": 0.01,
+    "yaw_jitter_rad": 0.05
+  },
+  "lift": {
+    "height_m": 0.19
+  },
+  "qc": {
+    "_note": "Episodes that fail any of these are discarded (kept under rejected/ with --keep-rejected).",
+    "min_lift_m": 0.1,
+    "min_block_end_z_m": 0.14,
+    "max_bystander_move_m": 0.02,
+    "max_joint_track_err_rad": 0.08,
+    "max_block_offset_in_hand_m": [
+      0.02,
+      0.012,
+      0.015
+    ],
+    "min_frames": 40
+  },
+  "_scenario": {
+    "id": "S45",
+    "pieces": 9,
+    "mix": "rare-blue",
+    "counts": {
+      "blue": 1,
+      "black": 4,
+      "beige": 4
+    },
+    "missing_screw": {
+      "blue": 0,
+      "black": 2,
+      "beige": 2
+    },
+    "pile": "spread",
+    "look": "default",
+    "jitter": "calibrated"
+  }
+}

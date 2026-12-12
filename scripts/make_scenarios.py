@@ -10,6 +10,7 @@ clutter and jitter, plus the generator flags it needs (colours present, clean fr
 
   python3 scripts/make_scenarios.py              # writes config/scenarios/S01.json ... S60.json + scenarios.json
   python3 scripts/make_scenarios.py --print      # also prints the scenario table (markdown)
+  python3 scripts/make_scenarios.py --start-z 0.17 --seed-base 40000 --out config/scenarios_z17
 """
 
 from __future__ import annotations
@@ -93,7 +94,7 @@ def defect_counts(counts: dict[str, int], level: float) -> dict[str, int]:
     return d
 
 
-def design() -> list[dict]:
+def design(seed_base: int = SEED_BASE, start_z: float | None = None) -> list[dict]:
     rows = []
     for ni, n in enumerate(PILE_SIZES):
         for m, mix in enumerate(MIXES):
@@ -115,7 +116,9 @@ def design() -> list[dict]:
         # Beige first: the generator breaks ties between colours in this order, and beige is the hardest to grasp.
         r["colors"] = [c for c in ("beige", "black", "blue") if r["counts"][c] > 0]
         r["clean_fraction"] = LOOKS[r["look"]]["clean"]
-        r["seed"] = SEED_BASE + 100 * int(r["id"][1:])
+        r["seed"] = seed_base + 100 * int(r["id"][1:])
+        if start_z is not None:
+            r["start_z_m"] = start_z
         r["episodes"] = EPISODES_PER_SCENARIO
     return rows
 
@@ -152,6 +155,8 @@ def build_layout(base: dict, s: dict) -> dict:
         lay["start"]["z_jitter_m"] = WIDE_JITTER["start_z_m"]
         lay["start"]["yaw_jitter_rad"] = WIDE_JITTER["start_yaw_rad"]
 
+    if "start_z_m" in s:
+        lay["start"]["z_m"] = s["start_z_m"]  # fingertip height above the table at the episode start
     lay["_scenario"] = {k: s[k] for k in ("id", "pieces", "mix", "counts", "missing_screw", "pile", "look", "jitter")}
     return lay
 
@@ -174,10 +179,14 @@ def main() -> int:
     ap.add_argument("--base", type=Path, default=REPO / "config" / "sim_layout.json", help="Base layout to copy.")
     ap.add_argument("--out", type=Path, default=REPO / "config" / "scenarios", help="Folder for the scenario files.")
     ap.add_argument("--print", action="store_true", help="Print the scenario table (markdown).")
+    ap.add_argument("--start-z", type=float, default=None,
+                    help="Start fingertip height above the table in m (default: the base layout's, 0.19).")
+    ap.add_argument("--seed-base", type=int, default=SEED_BASE,
+                    help="Seeds are seed-base + 100 x scenario number; use a new base for every new set.")
     args = ap.parse_args()
 
     base = json.loads(args.base.read_text())
-    rows = design()
+    rows = design(args.seed_base, args.start_z)
     args.out.mkdir(parents=True, exist_ok=True)
     for s in rows:
         path = args.out / f"{s['id']}.json"
