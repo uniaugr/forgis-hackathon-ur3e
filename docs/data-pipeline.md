@@ -35,7 +35,28 @@ Keep GR00T N1.7 episodes short (grasp target color + lift clear of the crate), a
 - `"pick a black terminal block and lift it"`
 - `"pick a beige terminal block and lift it"`
 
-## 2. Exporting from Isaac Sim (on Brev)
+## 2. Generating Isaac Sim rollouts on Brev
+
+Inside the Brev `vscode` container (`/workspace/isaaclab` + `/workspace/forgis-hackathon-ur3e`):
+
+- Edit measured bin/crate/camera coordinates in [config/sim_layout.json](../config/sim_layout.json).
+- Generate headless episodes at 15 Hz (UR3 + Damiao gripper visuals + 3 bins + 20 blocks + `cam_overhead` & `cam_wrist`):
+  ```bash
+  cd /workspace/isaaclab
+  uv run isaaclab -p /workspace/forgis-hackathon-ur3e/scripts/sim_ur3_kitting.py \
+    --num-episodes 100 \
+    --out /workspace/forgis-hackathon-ur3e/sim_rollouts
+  ```
+- To watch the simulation live in the Brev web viewer (`/viewer/`), add `--viz kit --livestream 2`.
+
+> **Brev `vscode` container note:** The container exports `UV_PROJECT_ENVIRONMENT=/opt/isaaclab-venv` globally. When running `uv sync` in `/workspace/forgis-hackathon-ur3e`, isolate the repo's `.venv`:
+> ```bash
+> cd /workspace/forgis-hackathon-ur3e
+> unset VIRTUAL_ENV && UV_PROJECT_ENVIRONMENT=/workspace/forgis-hackathon-ur3e/.venv uv sync
+> ```
+> After that, invoke repo scripts directly with `.venv/bin/python scripts/lerobot_export.py ...`.
+
+## 3. Exporting from Isaac Sim & Cosmos Transfer
 
 You have two equally clean ways to feed Isaac Sim (and Cosmos Transfer) rollouts into `scripts/lerobot_export.py`:
 
@@ -66,31 +87,34 @@ sim_rollouts/ep_0001/
 ├── cam_overhead.mp4    # or cam_overhead/000000.jpg ... (Cosmos Transfer can replace the MP4 directly)
 └── cam_wrist.mp4       # or cam_wrist/000000.jpg ...
 ```
-Then convert all rollouts in one command:
+Then convert all rollouts in one command (using `.venv/bin/python` on Brev, or `uv run python` locally):
 ```bash
-uv run python scripts/lerobot_export.py convert-npz sim_rollouts/ep_* --out datasets/sim_ur3
+cd /workspace/forgis-hackathon-ur3e
+.venv/bin/python scripts/lerobot_export.py convert-npz sim_rollouts/ep_* \
+  --out datasets/sim_ur3 --image-size 640x480
+.venv/bin/python scripts/lerobot_export.py validate datasets/sim_ur3
 ```
 
-## 3. Exporting real `cell_api` demonstrations
+## 4. Exporting real `cell_api` demonstrations
 
 Download recorded episodes from the cell, then run:
 ```bash
 uv run python scripts/lerobot_export.py convert-real ~/episodes/ep_* \
-  --out datasets/real_ur3 --only-success
+  --out datasets/real_ur3 --image-size 640x480 --only-success
 ```
 Real `cam2` is mapped to `observation.images.cam_overhead`, `cam1` to `observation.images.cam_wrist`, and gripper width is normalized to `[0, 1]` using `episode.json` calibration (fallback: `94.6 mm` open, `0.7 mm` closed).
 
-> Tip: if real and sim cameras have different resolutions, pass `--image-size 640x480` when exporting so merged datasets have uniform video dimensions.
+> Tip: keep `--image-size 640x480` consistent across both `convert-npz` and `convert-real` so merged datasets have uniform video dimensions.
 
-## 4. Merging and validating before training
+## 5. Merging and validating before training
 
 Combine sim / Cosmos-augmented episodes with real episodes, then validate before launching a Brev GPU job:
 ```bash
-uv run python scripts/lerobot_export.py merge datasets/sim_ur3 datasets/real_ur3 --out datasets/mixed_ur3
-uv run python scripts/lerobot_export.py validate datasets/mixed_ur3
+.venv/bin/python scripts/lerobot_export.py merge datasets/sim_ur3 datasets/real_ur3 --out datasets/mixed_ur3
+.venv/bin/python scripts/lerobot_export.py validate datasets/mixed_ur3
 ```
 
-## 5. Fine-tuning GR00T N1.7 on Brev
+## 6. Fine-tuning GR00T N1.7 on Brev
 
 The exporter writes `meta/modality.json` matching [config/gr00t_ur3_modality.py](../config/gr00t_ur3_modality.py) 1:1:
 - `video`: `overhead`, `wrist`

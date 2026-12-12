@@ -2,6 +2,13 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
+## 2026-12-12: Isaac Sim UR3 kitting data generator on Brev (Joseph)
+- Set up and verified the pipeline inside Brev container `vscode` (`isaac-launchable-b3636b`, L40S, Isaac Sim 6.2 / Isaac Lab 3.0).
+- Verified `ur3.usd` with `rot=(0,0,1,0)` (XYZW) aligns `wrist_3_link` with `ur_kinematics.flange(q)` to 0.000 mm.
+- Added `config/sim_layout.json` and `scripts/sim_ur3_kitting.py` (UR3, animated gripper, 3 bins, 20 blocks, `cam_overhead` & `cam_wrist`).
+- Ran 3-episode smoke test (blue/black/beige pick-and-lift), exported to `datasets/sim_smoke` (`216 frames`, `3 tasks`), and passed `lerobot_export.py validate` with `0 warning(s)`. Verified camera renders visually.
+- Next: update `config/sim_layout.json` with exact measured cell coordinates, batch-generate sim rollouts + Cosmos Transfer, and record real `cell_api` demos to co-train GR00T N1.7.
+
 ## 2026-12-12: shared LeRobot v2.1 + GR00T N1.7 data pipeline (Joseph)
 - Diagnosed the low-z stop in freedrive via `watch_state.py`: stays in `freedrive` at `z=+0.048 m`, trips UR safety
   violation (`mode=error`) by `z=+0.015 m` (joints away from limits). Needs organiser pendant adjustment or crate riser.

@@ -15,9 +15,9 @@ The robot sorts 20 DIN-rail terminal blocks (blue / black / beige, 7 defective) 
 | [docs/data-pipeline.md](docs/data-pipeline.md) | Shared LeRobot v2.1 + GR00T N1.7 dataset contract (sim + Cosmos + real) and Brev training script |
 | [docs/worklog.md](docs/worklog.md) | What each of us did and found, newest first. Add an entry when you finish something |
 | [docs/challenge-summary.md](docs/challenge-summary.md) | The brief, scoring and rules in one page |
-| `scripts/` | Our own tools: `lerobot_export.py`, `train_gr00t_n17.sh`, `keyboard_teleop.py`, `measure_workspace.py`, `check_kinematics.py`, `watch_state.py`, `fetch_examples.sh` |
+| `scripts/` | Our own tools: `sim_ur3_kitting.py`, `lerobot_export.py`, `train_gr00t_n17.sh`, `keyboard_teleop.py`, `measure_workspace.py`, `check_kinematics.py`, `watch_state.py`, `fetch_examples.sh` |
 | `tests/` | Offline tests (`uv run python tests/test_teleop_math.py`, `uv run python tests/test_lerobot_export.py`) |
-| `config/` | Shared cell config (workspace box) and `gr00t_ur3_modality.py` (GR00T N1.7 embodiment config) |
+| `config/` | Shared cell config (`sim_layout.json`, workspace box) and `gr00t_ur3_modality.py` (GR00T N1.7 embodiment config) |
 | `CLAUDE.md` | Rules for anyone (or any AI assistant) working in this repo, safety first |
 
 The organisers' original material (CAD, challenge docs) is **not** committed: keep your copy in

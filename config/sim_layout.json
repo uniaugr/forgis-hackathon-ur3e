@@ -1,0 +1,53 @@
+{
+  "home_joints_deg": [-89.4, -83.9, -88.4, -87.9, 85.0, -45.6],
+  "tool_offset_m": 0.177,
+  "table_z": 0.0,
+  "source_crate": {
+    "center": [-0.14, -0.32, 0.0],
+    "inner_size": [0.22, 0.16, 0.055],
+    "wall_thickness": 0.008,
+    "floor_thickness": 0.006,
+    "color": [0.35, 0.36, 0.38]
+  },
+  "kit_bin": {
+    "center": [0.12, -0.30, 0.0],
+    "inner_size": [0.14, 0.12, 0.06],
+    "wall_thickness": 0.008,
+    "floor_thickness": 0.006,
+    "color": [0.08, 0.46, 0.16]
+  },
+  "reject_bin": {
+    "center": [0.12, -0.14, 0.0],
+    "inner_size": [0.14, 0.12, 0.06],
+    "wall_thickness": 0.008,
+    "floor_thickness": 0.006,
+    "color": [0.08, 0.22, 0.62]
+  },
+  "blocks": {
+    "counts": {
+      "blue": 10,
+      "black": 8,
+      "beige": 2
+    },
+    "size": [0.042, 0.034, 0.010],
+    "colors": {
+      "blue": [0.04, 0.18, 0.68],
+      "black": [0.025, 0.025, 0.030],
+      "beige": [0.76, 0.64, 0.44]
+    }
+  },
+  "cam_overhead": {
+    "pos": [-0.03, -0.34, 1.02],
+    "target": [-0.03, -0.27, 0.02],
+    "width": 640,
+    "height": 480,
+    "focal_length": 18.0
+  },
+  "cam_wrist": {
+    "pos": [0.0, -0.052, 0.030],
+    "tilt_deg": 12.0,
+    "width": 640,
+    "height": 480,
+    "focal_length": 18.0
+  }
+}
