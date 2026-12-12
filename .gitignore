@@ -226,6 +226,13 @@ __marimo__/
 Challenge_3_Switchgear_kitting/
 Challenge_3_Switchgear_kitting-*.zip
 CLAUDE.local.md
+assets/
+*.stl
+*.step
+*.stp
+*.usd
+*.usda
+*.usdc
 
 # Our additions
 # the organisers' cell_api examples, fetched by scripts/fetch_examples.sh

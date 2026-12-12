@@ -9,6 +9,12 @@ One entry per piece of work: who, what, what we found, what's next. Keep it shor
   auto-downscaling), `scripts/setup_pf_inspector.sh`, `docs/defect-inspection.md`, and offline tests in
   `tests/test_defect_inspector.py`.
 
+## 2026-12-12: Calibrated cell twin & CAD block USDs in Isaac Sim (Joseph)
+- Calibrated `cam2` (`[0.529, -0.279, 0.765]` -> `[0.319, -0.252, 0.0]`, 4:3 `640x480` dataset crop & `640x640` full sensor) and `cam1` (`640x360` 16:9 on `+X_flange` L-bracket) directly against live `UR3_1` `state()` + `cam1`/`cam2` images.
+- Added `scripts/convert_cad_blocks.py` to convert the official `RS PRO 878-7496` (blue/black) and `Wieland WTN 4` (beige) binary STLs (kept outside git in Brev `/workspace/assets/`) into 6 multi-material USD rigid bodies (`convexHull` colliders + linear PBR housings/clamps/screws/busbars, including `missing_screw` defect variants).
+- Updated `config/sim_layout.json` and `scripts/sim_ur3_kitting.py` with realistic Euro source crate, green kit / blue reject bins, white worktop, Jetson, camera mast, articulated tapered Damiao gripper fingers along `+-Y_flange`, and `--pose-check` / `--cam2-full-sensor`.
+- Verified `--pose-check` side-by-side with live `cam1`/`cam2`, ran a 3-episode CAD smoke test (`ik_err` `0.46-0.50 mm`), and validated `datasets/sim_smoke_v2` (`216 frames`, `3 tasks`, `0 warning(s)`).
+
 ## 2026-12-12: Isaac Sim UR3 kitting data generator on Brev (Joseph)
 - Set up and verified the pipeline inside Brev container `vscode` (`isaac-launchable-b3636b`, L40S, Isaac Sim 6.2 / Isaac Lab 3.0).
 - Verified `ur3.usd` with `rot=(0,0,1,0)` (XYZW) aligns `wrist_3_link` with `ur_kinematics.flange(q)` to 0.000 mm.

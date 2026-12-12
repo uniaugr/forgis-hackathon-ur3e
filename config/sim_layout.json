@@ -1,53 +1,76 @@
 {
-  "home_joints_deg": [-89.4, -83.9, -88.4, -87.9, 85.0, -45.6],
-  "tool_offset_m": 0.177,
+  "home_joints_deg": [-19.77, -101.22, -62.98, -105.79, 90.0, -1.45],
+  "live_check_joints_deg": [-22.73, -117.37, -61.31, -88.93, 87.67, -4.49],
+  "tool_offset_m": 0.1773,
   "table_z": 0.0,
+  "table": {
+    "center": [0.18, -0.25, 0.0],
+    "size": [0.80, 0.80, 0.020],
+    "color": [0.76, 0.78, 0.80]
+  },
   "source_crate": {
-    "center": [-0.14, -0.32, 0.0],
-    "inner_size": [0.22, 0.16, 0.055],
+    "center": [0.360, -0.245, 0.0],
+    "inner_size": [0.236, 0.336, 0.115],
     "wall_thickness": 0.008,
-    "floor_thickness": 0.006,
-    "color": [0.35, 0.36, 0.38]
+    "floor_thickness": 0.012,
+    "rim_width": 0.016,
+    "rim_height": 0.014,
+    "color": [0.18, 0.19, 0.21]
   },
   "kit_bin": {
-    "center": [0.12, -0.30, 0.0],
-    "inner_size": [0.14, 0.12, 0.06],
-    "wall_thickness": 0.008,
-    "floor_thickness": 0.006,
-    "color": [0.08, 0.46, 0.16]
+    "center": [0.155, -0.340, 0.0],
+    "inner_size": [0.097, 0.152, 0.072],
+    "wall_thickness": 0.004,
+    "floor_thickness": 0.005,
+    "color": [0.008, 0.17, 0.038]
   },
   "reject_bin": {
-    "center": [0.12, -0.14, 0.0],
-    "inner_size": [0.14, 0.12, 0.06],
-    "wall_thickness": 0.008,
-    "floor_thickness": 0.006,
-    "color": [0.08, 0.22, 0.62]
+    "center": [0.162, -0.145, 0.0],
+    "inner_size": [0.090, 0.098, 0.065],
+    "wall_thickness": 0.004,
+    "floor_thickness": 0.005,
+    "color": [0.014, 0.055, 0.28]
   },
-  "blocks": {
-    "counts": {
-      "blue": 10,
-      "black": 8,
-      "beige": 2
+  "props": {
+    "jetson": {
+      "center": [0.278, 0.045, 0.0],
+      "yaw_deg": 25.0
     },
-    "size": [0.042, 0.034, 0.010],
-    "colors": {
-      "blue": [0.04, 0.18, 0.68],
-      "black": [0.025, 0.025, 0.030],
-      "beige": [0.76, 0.64, 0.44]
+    "camera_mast": {
+      "pos": [0.605, -0.272, 0.0],
+      "size": [0.036, 0.036, 0.66]
     }
   },
+  "blocks": {
+    "assets_dir": "/workspace/assets/blocks",
+    "roster": {
+      "rs878_blue": 7,
+      "rs878_blue_missing_screw": 3,
+      "rs878_black": 5,
+      "rs878_black_missing_screw": 3,
+      "wtn4_beige": 1,
+      "wtn4_beige_missing_screw": 1
+    },
+    "lift_target": [0.26, -0.22, 0.21],
+    "max_reach_r": 0.48
+  },
   "cam_overhead": {
-    "pos": [-0.03, -0.34, 1.02],
-    "target": [-0.03, -0.27, 0.02],
+    "pos": [0.529, -0.279, 0.765],
+    "target": [0.319, -0.252, 0.0],
     "width": 640,
     "height": 480,
-    "focal_length": 18.0
+    "focal_length": 26.83,
+    "horizontal_aperture": 20.955,
+    "full_sensor_width": 640,
+    "full_sensor_height": 640,
+    "full_sensor_focal_length": 21.16
   },
   "cam_wrist": {
-    "pos": [0.0, -0.052, 0.030],
-    "tilt_deg": 12.0,
+    "pos": [0.088, 0.0, 0.022],
+    "tilt_deg": 14.5,
     "width": 640,
-    "height": 480,
-    "focal_length": 18.0
+    "height": 360,
+    "focal_length": 9.5,
+    "horizontal_aperture": 20.955
   }
 }

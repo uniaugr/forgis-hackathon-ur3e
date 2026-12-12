@@ -39,15 +39,29 @@ Keep GR00T N1.7 episodes short (grasp target color + lift clear of the crate), a
 
 Inside the Brev `vscode` container (`/workspace/isaaclab` + `/workspace/forgis-hackathon-ur3e`):
 
-- Edit measured bin/crate/camera coordinates in [config/sim_layout.json](../config/sim_layout.json).
-- Generate headless episodes at 15 Hz (UR3 + Damiao gripper visuals + 3 bins + 20 blocks + `cam_overhead` & `cam_wrist`):
-  ```bash
-  cd /workspace/isaaclab
-  uv run isaaclab -p /workspace/forgis-hackathon-ur3e/scripts/sim_ur3_kitting.py \
-    --num-episodes 100 \
-    --out /workspace/forgis-hackathon-ur3e/sim_rollouts
-  ```
-- To watch the simulation live in the Brev web viewer (`/viewer/`), add `--viz kit --livestream 2`.
+1. **Build CAD block USDs once** (kept outside git in `/workspace/assets/blocks/`):
+   ```bash
+   cd /workspace/isaaclab
+   uv run python /workspace/forgis-hackathon-ur3e/scripts/convert_cad_blocks.py \
+     --cad-dir /workspace/assets/cad_raw \
+     --out-dir /workspace/assets/blocks
+   ```
+   Converts `RS PRO 878-7496` (blue/black) and `Wieland WTN 4` (beige) binary STLs (`housing`, `clamps`, `screws`, `busbar`) into centered right-handed Z-up meter USDs with linear-space PBR materials and lightweight `convexHull` colliders (good + `missing_screw` defect variants).
+
+2. **Check calibration pose against the real cell** (optional, renders `cam_overhead` at `640x640` full-sensor or `640x480` dataset crop and `cam_wrist` at `640x360`):
+   ```bash
+   uv run isaaclab -p /workspace/forgis-hackathon-ur3e/scripts/sim_ur3_kitting.py \
+     --pose-check --cam2-full-sensor --out /tmp/sim_pose_check
+   ```
+
+3. **Generate headless episodes at 15 Hz** (calibrated `UR3_1` cell geometry, multi-part Damiao gripper, Euro crate, green/blue bins, Jetson, mast, and 20 CAD blocks):
+   ```bash
+   cd /workspace/isaaclab
+   uv run isaaclab -p /workspace/forgis-hackathon-ur3e/scripts/sim_ur3_kitting.py \
+     --num-episodes 100 \
+     --out /workspace/forgis-hackathon-ur3e/sim_rollouts
+   ```
+   Edit cell/camera coordinates in [config/sim_layout.json](../config/sim_layout.json) or pass `--assets-dir` to override `/workspace/assets/blocks`. To watch the simulation live in the Brev web viewer (`/viewer/`), add `--viz kit --livestream 2`.
 
 > **Brev `vscode` container note:** The container exports `UV_PROJECT_ENVIRONMENT=/opt/isaaclab-venv` globally. When running `uv sync` in `/workspace/forgis-hackathon-ur3e`, isolate the repo's `.venv`:
 > ```bash
@@ -104,7 +118,7 @@ uv run python scripts/lerobot_export.py convert-real ~/episodes/ep_* \
 ```
 Real `cam2` is mapped to `observation.images.cam_overhead`, `cam1` to `observation.images.cam_wrist`, and gripper width is normalized to `[0, 1]` using `episode.json` calibration (fallback: `94.6 mm` open, `0.7 mm` closed).
 
-> Tip: keep `--image-size 640x480` consistent across both `convert-npz` and `convert-real` so merged datasets have uniform video dimensions.
+> Tip: `sim_ur3_kitting.py` renders native `640x480` (4:3, matching `cam2`'s `2240x1680` dataset crop) for `cam_overhead` and `640x360` (16:9, matching `cam1`'s `1280x720`) for `cam_wrist`. Omit `--image-size` in `convert-npz` to keep native per-camera aspect ratios, or pass `--image-size 640x480` across both `convert-npz` and `convert-real` if a uniform resolution is needed.
 
 ## 5. Merging and validating before training
 
