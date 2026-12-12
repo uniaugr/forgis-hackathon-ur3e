@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Challenge material (local only)
+Challenge_3_Switchgear_kitting/
+Challenge_3_Switchgear_kitting-*.zip
+CLAUDE.local.md
