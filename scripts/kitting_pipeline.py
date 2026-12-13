@@ -10,7 +10,7 @@
         HOVER     IK to the grey box centre, 17 cm above its floor (tool z 0.182 m)
         PICK      ask the VLA (GR00T) to grasp that colour, then ALWAYS return to the hover pose
                   failed -> open gripper, retry (re-observe, colour re-chosen; a colour that fails twice is deprioritised)
-        CHECK     held piece goes to the fixed check position (always IK; not decided yet); Qwen inspector: colour + defect -> kit | reject | back
+        CHECK     held piece goes to the fixed check position (always IK, base-frame TCP); Qwen inspector: colour + defect -> kit | reject | back
         PLACE     to the centre of the destination box, drop, then return to the hover pose above the grey box
 
 Pieces (each one a plain class you can swap or test alone):
@@ -29,7 +29,7 @@ Run:
   python scripts/kitting_pipeline.py ... --execute                                        # moves the arm (see below)
 
 SAFETY (CLAUDE.md applies): --execute needs config/workspace_box.json (or --box), taught stations, the camera calibration
-(config/overhead_homography.json), a decided check position (inspect_xyz), and "someone at the emergency stop" confirmed at the prompt;
+(config/overhead_homography.json), a configured check position (inspect_xyz), and "someone at the emergency stop" confirmed at the prompt;
 Ctrl-C calls cell.stop(); a box detected far from where it should be, an IK or a safety failure aborts the run instead
 of improvising. Teleop or touching a part during a run disqualifies that run: no human input once started.
 """
@@ -105,7 +105,7 @@ class Stations:
     min_tool_z: float = 0.012  # the tool tip never below this (table / crate floor)
     source_floor_z: float = 0.012  # top of the grey box floor
     hover_height_m: float = 0.17  # hover over the grey box centre: tool z = floor + 0.17 m (= 0.182; the sim demos start at 0.19 +-0.01)
-    inspect_xyz: tuple[float, float, float] | None = None  # CHECK position (tool tip, base frame): NOT DECIDED YET. Always reached by IK
+    inspect_xyz: tuple[float, float, float] | None = None  # CHECK position (tool tip, base frame): reached by IK
     inspect_yaw: float | None = None  # tool heading at the check position; default: the run's `yaw`
     inspect_quat: tuple[float, float, float, float] | None = None  # optional full orientation [qx qy qz qw] if the camera needs a tilt
     observe_joints: tuple[float, ...] | None = None  # taught pose with the arm out of the head camera's view; default: home
@@ -121,7 +121,7 @@ class Stations:
         return max(self.source_top_z, self.kit_top_z, self.reject_top_z) + self.release_clearance_m
 
     def inspect_T(self) -> np.ndarray | None:
-        """The fixed check pose as a 4x4, or None while it is not decided."""
+        """The fixed check pose as a 4x4, or None if unconfigured."""
         if self.inspect_xyz is None:
             return None
         if self.inspect_quat is not None:
@@ -518,6 +518,7 @@ class Phase(str, Enum):
     PLACE_KIT = "place_kit"
     PLACE_REJECT = "place_reject"
     RETURN_SOURCE = "return_source"
+    SCRAMBLE = "scramble"
     NEEDS_RESET = "needs_reset"
     DONE = "done"
     FAILED = "failed"
@@ -612,7 +613,7 @@ class RunInterrupted(Exception):
 class KittingRun:
     def __init__(self, arm: Arm, picker: PickPolicy, inspector: Inspector, need: dict[str, int], cfg: RunConfig | None = None,
                  log: EventLog | None = None, stop: threading.Event | None = None, clock=time.monotonic,
-                 scenes=None, resetter=None) -> None:
+                 scenes=None, resetter=None, scrambler=None) -> None:
         self.arm, self.picker, self.inspector = arm, picker, inspector
         self.cfg, self.log, self.stop, self.clock = cfg or RunConfig(), log or EventLog(None), stop or threading.Event(), clock
         if not need or any(c not in STOCK or type(n) is not int or not 0 < n <= STOCK[c] for c, n in need.items()):
@@ -626,6 +627,7 @@ class KittingRun:
         self.stock = Counter(STOCK)  # our own tally of what is left in the source bin (used when there is no camera)
         self.scenes = scenes if scenes is not None else BookkeepingScene(arm.st, self.stock)
         self.resetter = resetter or NoReset()
+        self.scrambler = scrambler
         self.failures: Counter = Counter()
         self.picks = 0
         self.phase = Phase.IDLE
@@ -753,6 +755,7 @@ class KittingRun:
 
     def _loop(self) -> RunResult:
         cfg, misses, unreliable, resets = self.cfg, 0, 0, 0
+        missed_color = None
         while sum(self.remaining.values()) > 0:
             self._guard()
             if self.picks >= cfg.max_picks:
@@ -767,6 +770,18 @@ class KittingRun:
                 continue
             unreliable = 0
 
+            # Always refresh perception after the first miss before attempting contact.
+            if missed_color is not None and self.scrambler is not None and resets < cfg.max_resets:
+                self._set(Phase.SCRAMBLE, target=missed_color)
+                self.arm.require_grip(False)
+                self._guard()
+                if self.scrambler.scramble(scene, missed_color):
+                    resets += 1
+                    misses = 0
+                    self.failures.pop(missed_color, None)
+                    missed_color = None
+                    continue  # the drag invalidated this observation
+            missed_color = None
             self._set(Phase.CHOOSE)
             choice = choose_color(self.remaining, scene.counts, self.failures, cfg.max_color_failures)
             if choice is None or misses >= cfg.max_consecutive_misses:
@@ -795,6 +810,7 @@ class KittingRun:
             self._hover(scene)  # always back above the grey box centre after the VLA
             if not res.ok:
                 misses += 1
+                missed_color = color
                 self.failures[color] += 1
                 self.arm.gripper_open()
                 continue  # retry: observe again, choose again

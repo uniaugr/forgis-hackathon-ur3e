@@ -13,8 +13,8 @@ Built on the teammates' `scripts/motion_primitives.py` (taught home, `move_j`), 
             3. else NEEDS_RESET (hook, not written: the run stops with a clear reason)
    HOVER    IK to the grey box centre, 17 cm above its floor (tool z 0.182 m, tool down)
    PICK     the VLA grasps that colour; then ALWAYS back to the hover pose
-            failed -> gripper open, retry from OBSERVE (colour re-chosen; a colour failing twice in a row is deprioritised)
-   CHECK    held piece to the fixed check position (always by IK; position NOT DECIDED YET) -> Qwen: colour + defect -> kit | reject | return_to_source
+            failed -> open, reobserve, attempt targeted SCRAMBLE if enabled, reobserve after a drag
+   CHECK    held piece to the fixed check position (IK with configured TCP quaternion) -> Qwen: colour + defect -> kit | reject | return_to_source
    PLACE    centre of the destination box (as detected), drop, back to the hover pose above the grey box
 ```
 The tally uses the inspected colour. The shell checks grip at pickup, before and after inspection, and at the drop.
@@ -30,8 +30,9 @@ inside the bin. Drops still target the centre, so accumulation and the final con
   The gripper closes during the servo session. Verify gateway timing with the real policy before relying on this.
 - An unavailable inspector or an uncertain non-defective reading gets one fresh inspection. Persistent service
   failure stops the run holding the piece. A known defect or persistent confidence below 0.70 goes to reject.
-- Three consecutive misses or no visible requested colours trigger the reset hook. The default stops at
-  `needs_reset`. A custom hook can request at most two resets per run, each followed by a fresh observation.
+- A configured scrambler gets the first miss after a fresh reliable observation. Only the missed colour is eligible.
+  Successful scrambles and general resets share a two-action budget. When scrambling is unavailable or declined,
+  the normal fallback remains three consecutive misses or no requested colour visible, then `needs_reset` by default.
 
 ## IK: what it is for (and not for)
 The cell has `move_l` / `move_j` and the policy outputs joint targets, so **IK does not move the arm**. `scripts/ur_ik.py`
@@ -70,19 +71,19 @@ Outputs: `runs/<ts>/events.jsonl` and `runs/<ts>/status.json` (phase, counts, el
 - **Hover height**: 17 cm is measured from the grey box *floor* (tool z = 0.012 + 0.17 = 0.182 m), which is inside the sim demos' start
   height (0.19 +- 0.01). Measured from the rim it would be z = 0.297 m, and the UR3 cannot reach above ~0.20 m over the crate
   with the tool down (checked with IK). `hover_height_m` / `source_floor_z` in `config/stations.json`.
-- **Check position**: not decided. `inspect_xyz` (+ `inspect_yaw`, or a full `inspect_quat` for a tilted tool) in `config/stations.json`;
-  it is always reached by IK (`Arm.go_T`: rise if low, solve, verified joint transfer) and is part of the pre-flight reachability check.
-  Until it is set, `--execute` refuses; dry run / `--sim` check from wherever the arm is and log a note. Pick it so the held piece
-  is in cam2's view (and in reach: tool-down height must be <= ~0.20 m near the crate, more nearer the base).
+- **Check position** uses the measured base-frame TCP from `config/stations.json`. Preserve both `inspect_xyz`
+  (metres) and `inspect_quat` (xyzw) when adding bin geometry. Both demos use this pose by default. Preflight
+  checks reachability using the current tool offset. Verify the workspace includes z = 0.525191 m, the wrist
+  sweep clears equipment and the held piece is visible before live use.
 - "Head camera" is read as cam2 (overhead, on the mast).
-- Teach `config/stations.json` (source/kit/reject xy, rim heights, `inspect_xyz`, optional `observe_joints`), calibrate the camera.
+- Teach `config/stations.json` (source/kit/reject xy, source floor and rim heights, optional `observe_joints`), calibrate the camera.
 - Reset logic (NEEDS_RESET) is a stub: `NoReset` never resets.
 - Nothing here has moved the real arm. Tests: `tests/test_ur_ik.py`, `tests/test_kitting_pipeline.py` (offline).
 
 ## Targeted scrambling experiment (offline only)
 
 Run `python scripts/demo_scramble.py` with NumPy. The demo installs a reset hook on the virtual cell.
-After three failed attempts, it selects a visible, still-needed piece, checks a lower approach and a
+After one failed pick, it selects a visible piece of the missed colour, checks a lower approach and a
 short inward slide with IK, then returns to hover and reobserves. It never closes the gripper during
 the slide. The example beige piece starts 64 mm from the crate centre and ends 14 mm from it.
 The normal picker, inspector and drop handle the next cycle. Hidden targets, blocked sweeps, insufficient

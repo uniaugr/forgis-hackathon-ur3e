@@ -21,7 +21,7 @@ class SimScramble:
         self.remaining, self.log = remaining, log
         self.moves = []
 
-    def plan(self, scene):
+    def plan(self, scene, color):
         if not scene.reliable or self.world.held is not None:
             return None
         arm, st = self.arm, self.arm.st
@@ -34,8 +34,10 @@ class SimScramble:
         approach_z = contact_z + 0.035
         hover = (*centre, st.hover_z)
         seed = ik.solve(ik.tool_down_T(hover, st.yaw), arm.offset, arm.q(), arm.jmin, arm.jmax)
-        for p in sorted(pile, key=lambda p: (-self.remaining.get(p.color, 0), p.id)):
-            if self.remaining.get(p.color, 0) <= 0 or scene.counts.get(p.color, 0) <= 0:
+        if self.remaining.get(color, 0) <= 0 or scene.counts.get(color, 0) <= 0:
+            return None
+        for p in pile:
+            if p.color != color:
                 continue
             delta = centre - p.xy
             distance = np.linalg.norm(delta)
@@ -66,8 +68,8 @@ class SimScramble:
             return p, path
         return None
 
-    def reset(self, scene):
-        plan = self.plan(scene)
+    def scramble(self, scene, color):
+        plan = self.plan(scene, color)
         if plan is None:
             self.log.event("scramble_skipped", reason="no visible needed piece with a clear reachable drag")
             return False
@@ -87,7 +89,7 @@ class SimScramble:
 
 
 def scenario(echo=True):
-    st = kp.Stations(home_joints=demo.HOME, inspect_xyz=(0.30, -0.12, 0.19))
+    st = demo.demo_stations()
     world, rec = demo.World(st, seed=3, defects=()), demo.Recorder()
     world.pieces = [demo.Piece(0, "beige", False, world.crate + [0.05, -0.04], 0),
                     demo.Piece(1, "blue", False, world.crate + [-0.05, 0.07], 0)]
@@ -96,7 +98,7 @@ def scenario(echo=True):
     log = kp.EventLog(None, clock=rec.clock, echo=echo)
     run = kp.KittingRun(arm, demo.OraclePicker(arm, world, rec), demo.OracleInspector(world, []),
                         {"beige": 1}, log=log, clock=rec.clock, scenes=demo.OracleScenes(world, rec))
-    run.resetter = SimScramble(arm, run.remaining, log)
+    run.scrambler = SimScramble(arm, run.remaining, log)
     return run, world
 
 
@@ -104,4 +106,4 @@ if __name__ == "__main__":
     run, world = scenario()
     result = run.run()
     print(result)
-    raise SystemExit(0 if result.success and run.resetter.moves else 1)
+    raise SystemExit(0 if result.success and run.scrambler.moves else 1)

@@ -242,10 +242,17 @@ class OracleInspector:
 
 
 # ----------------------------------------------------------------------------- run
-def run_demo(instruction: str, seed: int, check_xyz):
-    st = kp.Stations(home_joints=HOME)
+def demo_stations(check_xyz=None):
+    """Keep the virtual bin layout while sharing the pipeline's inspection TCP."""
     if check_xyz is not None:
-        st.inspect_xyz = tuple(check_xyz)
+        return kp.Stations(home_joints=HOME, inspect_xyz=tuple(check_xyz))
+    configured = kp.Stations.load()
+    return kp.Stations(home_joints=HOME, inspect_xyz=configured.inspect_xyz,
+                       inspect_quat=configured.inspect_quat, inspect_yaw=configured.inspect_yaw)
+
+
+def run_demo(instruction: str, seed: int, check_xyz=None):
+    st = demo_stations(check_xyz)
     world = World(st, seed)
     rec = Recorder()
     cell = RecCell(HOME, crate_xy=world.crate, rec=rec, world=world)
@@ -331,7 +338,7 @@ def render(st, world, rec, res, need, out: Path, fps: int, speed: float, instruc
     if st.inspect_xyz is not None:
         for a_, y_ in ((ax, st.inspect_xyz[1]), (side, st.inspect_xyz[2])):
             a_.plot([st.inspect_xyz[0]], [y_], marker="x", c="#8a2be2", ms=10, mew=2.5, zorder=4)
-        ax.text(st.inspect_xyz[0] + 0.015, st.inspect_xyz[1], "check (provisional)", fontsize=8, color="#8a2be2")
+        ax.text(st.inspect_xyz[0] + 0.015, st.inspect_xyz[1], "check", fontsize=8, color="#8a2be2")
     (arm_top,) = ax.plot([], [], "-o", c="#d4531f", lw=7, ms=8, solid_capstyle="round", zorder=5)
     (tip_top,) = ax.plot([], [], "o", c="k", ms=6, zorder=6)
     (arm_side,) = side.plot([], [], "-o", c="#d4531f", lw=4, ms=5, zorder=5)
@@ -438,8 +445,8 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=3)
     ap.add_argument("--fps", type=int, default=20)
     ap.add_argument("--speed", type=float, default=4.0, help="playback speed vs the real-time motion")
-    ap.add_argument("--check-xyz", type=float, nargs=3, default=[0.30, -0.12, 0.19], metavar=("X", "Y", "Z"),
-                    help="PROVISIONAL check position (the real one is not decided yet), tool tip, base frame")
+    ap.add_argument("--check-xyz", type=float, nargs=3, metavar=("X", "Y", "Z"),
+                    help="override the configured inspection TCP with a tool-down XYZ in the base frame")
     args = ap.parse_args()
     st, world, rec, res, need = run_demo(args.instruction, args.seed, args.check_xyz)
     print(f"pipeline result: success={res.success} reason={res.reason!r} kit={res.kit} rejected={res.rejected} picks={res.picks}"

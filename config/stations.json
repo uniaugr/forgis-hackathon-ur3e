@@ -1,0 +1,5 @@
+{
+  "_note": "Base-frame inspection TCP in metres, quaternion xyzw. Bin geometry still needs teaching.",
+  "inspect_xyz": [0.4485679386139934, -0.26484004322228516, 0.5251909007138301],
+  "inspect_quat": [0.38635313271831406, 0.01966230069434972, 0.9210082215670332, 0.045700181357192456]
+}
