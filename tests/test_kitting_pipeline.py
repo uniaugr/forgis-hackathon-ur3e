@@ -1,5 +1,6 @@
 """Offline checks of the kitting pipeline shell on a virtual cell (no robot, no network): python -m pytest tests"""
 
+import json
 import sys
 import threading
 from pathlib import Path
@@ -12,7 +13,7 @@ import kitting_pipeline as kp  # noqa: E402
 import scene_perception as sp  # noqa: E402
 import ur_ik as ik  # noqa: E402
 import ur_kinematics as kin  # noqa: E402
-from fake_cell import FakeCell  # noqa: E402
+from fake_cell import CellError, FakeCell  # noqa: E402
 
 HOME = (-1.4977582136737269, -1.6436947027789515, -1.190376106892721, -1.8033879438983362, 1.577185034751892, -0.07400256792177373)
 
@@ -116,16 +117,16 @@ def test_stock_exhaustion_is_reported():
     assert not res.success and res.reason.startswith("needs reset") and res.rejected == {"beige": 2}
 
 
-def test_inspector_failure_rejects_the_block():
-    class Boom:
-        def inspect(self, *_):
-            raise RuntimeError("server down")
+def test_inspector_failure_is_distinct_from_a_defect(monkeypatch):
+    import defect_inspector_client
 
-    st, cell, arm = make()
-    insp = kp.HttpInspector(cell)  # no defect client / server reachable here: fails safe
-    v = insp.inspect("blue", ["blue"])
-    assert v.decision == "reject" and v.is_defective
-    assert Boom  # (the class above documents the contract; HttpInspector is the one that must catch)
+    def offline(*args, **kwargs):
+        raise TimeoutError("offline")
+
+    monkeypatch.setattr(defect_inspector_client, "inspect_images", offline)
+    _, cell, _ = make()
+    v = kp.HttpInspector(cell).inspect("blue", ["blue"])
+    assert v.unavailable and v.decision == "reject"
 
 
 def test_stop_request_and_time_limit():
@@ -133,7 +134,7 @@ def test_stop_request_and_time_limit():
     stop = threading.Event()
     stop.set()
     res = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}, stop=stop).run()
-    assert res.reason == "stop requested" and not cell.log[:0]
+    assert res.reason == "stop requested" and cell.log == [("stop", None)]
     t = iter(range(0, 10_000, 100))  # the clock jumps 100 s per call
     st, cell, arm = make()
     res = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}, cfg=kp.RunConfig(time_limit_s=50),
@@ -205,6 +206,8 @@ class FakePolicy:
         self.offset, self.close, self.tasks, self.rising = offset, close, [], False
 
     def get_action(self, obs):
+        if self.tasks and obs["task"] != self.tasks[-1]:
+            self.rising = False
         self.tasks.append(obs["task"])
         q = np.asarray(obs["q"])
         T = kin.tcp(q, self.offset)
@@ -538,8 +541,192 @@ def test_camera_scene_finds_box_centres_and_counts_on_a_clean_frame():
     p2t = sp.PixelToTable.from_pairs(corners, [to_xy(*c) for c in corners])
     st = kp.Stations(kit_xy=to_xy(170 / 960, 380 / 960), reject_xy=(0.162, -0.145))
     scene = sp.CameraScene(None, st, p2t).observe_image(img)
-    assert scene.reliable, scene.notes
+    assert not scene.reliable and "reject box not found" in scene.notes
     assert np.allclose(scene.source_xy, (0.36, -0.245), atol=0.005)
     assert np.allclose(scene.kit_xy, st.kit_xy, atol=0.005)
-    assert "reject box not found" in scene.notes  # none drawn: the nominal place is kept, and the note says so
+    img[600:700, 550:650] = (200, 60, 10)
+    st.reject_xy = to_xy(600 / 960, 650 / 960)
+    scene = sp.CameraScene(None, st, p2t).observe_image(img)
+    assert scene.reliable, scene.notes
+    assert np.allclose(scene.reject_xy, st.reject_xy, atol=0.005)
     assert scene.counts["blue"] == 3
+
+
+@pytest.mark.parametrize("recipe", ["0 blue", "-1 black", "1.5 blue", "2 blue, 1 red", "1 blue and beige", "1 blueberry"])
+def test_invalid_or_partial_recipe_is_refused(recipe):
+    with pytest.raises(ValueError):
+        kp.parse_instruction(recipe)
+
+
+def test_live_configuration_cannot_silently_use_sim_positions(tmp_path):
+    taught = tmp_path / "stations.json"
+    taught.write_text('{"inspect_xyz": [0.3, -0.12, 0.19]}')
+    assert not kp.Stations.load(taught=taught).calibrated
+    st = kp.Stations()
+    data = {key: getattr(st, key) for key in ("source_xy", "kit_xy", "reject_xy", "source_floor_z",
+                                               "source_top_z", "kit_top_z", "reject_top_z")}
+    taught.write_text(json.dumps(data))
+    assert kp.Stations.load(taught=taught).calibrated
+    taught.write_text(json.dumps(dict(data, travel_z=float("nan"))))
+    with pytest.raises(ValueError):
+        kp.Stations.load(taught=taught)
+    with pytest.raises(ValueError):
+        kp.load_box([0, 0, 0, 1, float("nan"), 1])
+
+
+def test_cell_error_stops_and_persists_terminal_state(tmp_path):
+    _, cell, arm = make()
+
+    def refuse(*args, **kwargs):
+        raise CellError("protective stop")
+
+    cell.move_l = refuse
+    log = kp.EventLog(tmp_path, echo=False)
+    try:
+        result = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}, log=log).run()
+    finally:
+        log.close()
+    assert not result.success and "protective stop" in result.reason
+    assert cell.log[-1] == ("stop", None)
+    assert json.loads((tmp_path / "status.json").read_text())["phase"] == "failed"
+    assert json.loads((tmp_path / "events.jsonl").read_text().splitlines()[-1])["event"] == "end"
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_blocking_move_can_be_interrupted(timeout):
+    _, cell, arm = make()
+    stop, halted = threading.Event(), threading.Event()
+    now = [0.0]
+
+    def block(*args, **kwargs):
+        if timeout:
+            now[0] = 601
+        else:
+            stop.set()
+        if halted.wait(2):
+            raise CellError("move stopped")
+
+    cell.move_j = block
+    cell.stop = halted.set
+    run = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}, stop=stop, clock=lambda: now[0])
+    result = run.run()
+    assert halted.is_set() and not result.success and not cell.log
+    assert result.reason == ("time limit" if timeout else "stop requested")
+
+
+@pytest.mark.parametrize("fault", ["slip", "stuck", "stop", "retreat"])
+def test_release_accounting_and_no_automatic_recovery(fault):
+    _, cell, arm = make()
+    stop = threading.Event()
+
+    class FaultInspector:
+        def inspect(self, color, needed):
+            if fault == "slip":
+                cell.holding = False
+            elif fault == "stuck":
+                cell.gripper_open = lambda: None
+            elif fault == "stop":
+                stop.set()
+            else:
+                original = cell.gripper_open
+
+                def release():
+                    original()
+                    cell.move_l = lambda *a, **kw: (_ for _ in ()).throw(CellError("retreat refused"))
+
+                cell.gripper_open = release
+            return kp.Verdict(color, False, 1, "kit")
+
+    result = kp.KittingRun(arm, kp.ScriptedPicker(arm), FaultInspector(), {"blue": 1}, stop=stop).run()
+    assert not result.success and cell.log[-1] == ("stop", None)
+    assert result.kit == ({"blue": 1} if fault == "retreat" else {})
+    assert len(cell.releases) == int(fault == "retreat")
+
+
+def test_bad_policy_never_reaches_servo():
+    _, cell, arm = make()
+
+    class BadPolicy:
+        def get_action(self, obs):
+            return {"arm": np.full((1, 8, 6), np.nan), "gripper": np.zeros((1, 8, 1))}, {}
+
+    picker = kp.GrootPicker(arm, BadPolicy(), helpers=FakeHelpers)
+    result = kp.KittingRun(arm, picker, kp.NullInspector(), {"blue": 1}).run()
+    assert not result.success and "invalid policy action" in result.reason
+    assert not any(k.startswith("servo") for k, _ in cell.log)
+
+
+def test_persistent_inspection_outage_stops_with_piece(monkeypatch):
+    import defect_inspector_client
+
+    calls = []
+
+    def offline(*args, **kwargs):
+        calls.append(1)
+        raise TimeoutError("offline")
+
+    monkeypatch.setattr(defect_inspector_client, "inspect_images", offline)
+    _, cell, arm = make()
+    result = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.HttpInspector(cell), {"blue": 1}).run()
+    assert not result.success and result.picks == 1 and not result.rejected
+    assert cell.holding and not cell.releases and len(calls) == 2
+
+
+def test_repeated_misses_call_reset_and_reobserve():
+    _, cell, arm = make(grasp_results=[False, False, False, True])
+
+    class Reset:
+        def reset(self, scene):
+            return True
+
+    result = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}, resetter=Reset()).run()
+    assert result.success and result.picks == 4
+
+
+def test_closed_gripper_without_lift_is_not_a_success():
+    st, cell, arm = make(crate=False)
+    arm.joint_to_pose((*st.source_xy, st.start_z))
+    policy = FakePolicy(arm.offset)
+    policy.rising = True
+    picker = kp.GrootPicker(arm, policy, max_steps=16, helpers=FakeHelpers, sleep=lambda s: None)
+    with pytest.raises(kp.SafetyError, match="without confirming lift"):
+        picker.pick("blue")
+    assert not cell.servo_on and cell.holding
+
+
+def test_low_confidence_kit_decision_requires_second_look():
+    _, cell, arm = make()
+
+    class Uncertain:
+        calls = 0
+
+        def inspect(self, color, needed):
+            self.calls += 1
+            return kp.Verdict(color, False, 0.4 if self.calls == 1 else 0.98, "kit")
+
+    inspector = Uncertain()
+    result = kp.KittingRun(arm, kp.ScriptedPicker(arm), inspector, {"beige": 1}).run()
+    assert result.success and result.picks == 1 and inspector.calls == 2
+
+
+def test_joint_transfer_checks_rim_clearance_between_endpoints(monkeypatch):
+    st, cell, arm = make()
+    start = arm.tcp_xyz()
+    midpoint = [*st.source_xy, st.source_top_z]
+    monkeypatch.setattr(ik, "sample_path_cartesian", lambda *args: np.array([start, midpoint, start]))
+    with pytest.raises(kp.SafetyError, match="rim clearance"):
+        arm.joint_to(HOME)
+    assert not cell.log
+
+
+def test_stop_error_is_reported_without_retrying_motion():
+    _, cell, arm = make()
+
+    def offline():
+        raise TimeoutError("no stop acknowledgement")
+
+    cell.stop = offline
+    cell.holding = True
+    result = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}).run()
+    assert not result.success and "stop unconfirmed" in result.reason
+    assert cell.holding and not cell.log

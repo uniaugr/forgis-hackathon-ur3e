@@ -17,13 +17,28 @@ Built on the teammates' `scripts/motion_primitives.py` (taught home, `move_j`), 
    CHECK    held piece to the fixed check position (always by IK; position NOT DECIDED YET) -> Qwen: colour + defect -> kit | reject | return_to_source
    PLACE    centre of the destination box (as detected), drop, back to the hover pose above the grey box
 ```
-Pieces are counted by the colour the inspector reports, not the one asked for. Inspector errors fail safe: reject bin.
+The tally uses the inspected colour. The shell checks grip at pickup, before and after inspection, and at the drop.
+It records a placement only after the gripper reports empty, before retreat. This does not prove the piece landed
+inside the bin. Drops still target the centre, so accumulation and the final contents need physical verification.
+
+## Failure handling
+- A stop request or deadline triggers a watchdog that calls the arm and gripper stops even during a blocking move.
+  Ctrl-C, cell errors, planning failures and inconsistent grip feedback also stop the run. An unanswered stop is
+  reported in the result. Pending network requests can still take until their own timeout to return.
+- No automatic recovery, opening or homing follows a fault. A piece may still be held. Check the cell before restarting.
+- Invalid GR00T batches are refused. The first close command ends the batch and the policy must demonstrate a lift.
+  The gripper closes during the servo session. Verify gateway timing with the real policy before relying on this.
+- An unavailable inspector or an uncertain non-defective reading gets one fresh inspection. Persistent service
+  failure stops the run holding the piece. A known defect or persistent confidence below 0.70 goes to reject.
+- Three consecutive misses or no visible requested colours trigger the reset hook. The default stops at
+  `needs_reset`. A custom hook can request at most two resets per run, each followed by a fresh observation.
 
 ## IK: what it is for (and not for)
 The cell has `move_l` / `move_j` and the policy outputs joint targets, so **IK does not move the arm**. `scripts/ur_ik.py`
 (closed form, 8 branches, nearest-solution choice, straight-line planner) **verifies every path before the command is sent**,
 because the gateway enforces no workspace box: reachability, workspace box, tool above the table, joint limits, no elbow/wrist
-flip along a line. It also lets the pipeline run offline (`--sim`, tests) and as a dry run.
+flip along a line. Sampled joint transfers must also keep the tool above the highest rim plus release clearance.
+These checks do not model arm links, the carried piece, the mast or other equipment. The solver also lets the pipeline run offline (`--sim`, tests) and as a dry run.
 Reach (sim-twin layout, tool down): at most z = 0.20 m above the source crate, so the carry height is 0.19 m. The pre-flight
 re-checks reachability for the *detected* box centres every cycle and refuses what does not fit.
 
@@ -34,7 +49,7 @@ Classical colour segmentation on the head camera (cam2), no model. Needs the arm
   other rim heights.
 - **Boxes**: green = kit, blue = reject (searched near their nominal place), grey = source crate (hull of the blob, must look
   like the crate: aspect and size, else the view is "unreliable" and the run stops after 2 tries, never guesses).
-  A detected centre farther than 6 cm from its nominal place is refused. A box not found keeps its nominal place and is noted.
+  A detected centre farther than 6 cm from its nominal place is refused. Any missing box makes the whole observation unreliable. Nominal coordinates are for diagnostics only.
 - **Counts**: area / typical piece area per colour; scale comes from the crate itself. Tuned on ONE real frame
   (`captures/real_ref/cam2_live.jpg`: 3 blue, 2 beige found; black was inflated by the gripper in that frame). Check under the
   demo lighting: `python scripts/scene_perception.py --image frame.jpg --out overlay.jpg`. Touching same-colour pieces are
@@ -47,7 +62,8 @@ CELL_TOKEN=... python scripts/kitting_pipeline.py --instruction "..." --picker g
 CELL_TOKEN=... python scripts/kitting_pipeline.py --instruction "..." --execute                         # moves the arm
 ```
 `--execute` needs: `config/workspace_box.json`, `config/stations.json` (incl. `inspect_xyz`), `config/overhead_homography.json`,
-and "someone at the emergency stop". Dry run simulates every motion on a virtual copy of the arm (`scripts/fake_cell.py`).
+the GR00T picker, the HTTP inspector and someone at the emergency stop. The station file must include
+`source_xy`, `kit_xy`, `reject_xy`, `source_floor_z`, `source_top_z`, `kit_top_z`, `reject_top_z` and `inspect_xyz` for execution. Dry run simulates every motion on a virtual copy of the arm (`scripts/fake_cell.py`).
 Outputs: `runs/<ts>/events.jsonl` and `runs/<ts>/status.json` (phase, counts, elapsed; poll it from a UI).
 
 ## Open questions / before the first real run

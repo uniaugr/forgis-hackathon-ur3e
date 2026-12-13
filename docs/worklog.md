@@ -2,6 +2,12 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
+## 2026-12-13 — Kitting failure handling (Codex, joseph/pipeline-shell)
+- Added cancellation during blocking moves, grip and release checks, stricter camera and configuration checks,
+  bounded reset and inspection retries, and sampled tool clearance on joint transfers.
+- Offline tests cover cell errors, timeouts, malformed actions, lost grasps and failed releases. The simulated
+  five-piece kit took seven picks with two defects. Hardware, collision geometry and final bin contents remain unverified.
+
 ## 2026-12-12: Pipeline shell + IK path checks + head-camera perception (Joseph, branch `joseph/pipeline-shell`, not pushed)
 - `scripts/kitting_pipeline.py`: recipe -> observe -> choose colour (most requested seen, else most visible needed, else NEEDS_RESET) ->
   hover 17 cm above the grey box floor (z 0.182) -> VLA pick -> back to hover (retry on failure) -> head-camera defect check -> drop at the

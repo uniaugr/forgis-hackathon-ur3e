@@ -74,10 +74,13 @@ _WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "a": 1, "an": 1}
 def parse_instruction(text: str) -> dict[str, int]:
     """'2 blue, 2 black, 1 beige' / 'two blue and a beige' -> {'blue': 2, 'beige': 1}. Raises ValueError if unclear."""
     need: Counter = Counter()
-    for num, color in re.findall(r"(\d+|one|two|three|four|five|an?)\s+(blue|black|beige)", text.lower()):
+    parts = re.split(r"\s*(?:,\s*(?:and\s+)?|\band\b|\+)\s*|\s+(?=\d+\s)", text.lower().strip())
+    for part in parts:
+        match = re.fullmatch(r"(\d+|one|two|three|four|five|an?)\s+(blue|black|beige)(?: blocks?)?", part)
+        if not match or (match[1].isdigit() and int(match[1]) == 0):
+            raise ValueError(f"expected a positive count and colour, got {part!r}")
+        num, color = match.groups()
         need[color] += int(num) if num.isdigit() else _WORDS[num]
-    if not need:
-        raise ValueError(f"no '<count> <colour>' found in {text!r}; colours are {', '.join(COLORS)}")
     for color, n in need.items():
         if n > STOCK[color]:
             raise ValueError(f"asked for {n} {color} but the source bin only has {STOCK[color]}")
@@ -113,6 +116,10 @@ class Stations:
     def hover_z(self) -> float:
         return self.source_floor_z + self.hover_height_m
 
+    @property
+    def transfer_min_z(self) -> float:
+        return max(self.source_top_z, self.kit_top_z, self.reject_top_z) + self.release_clearance_m
+
     def inspect_T(self) -> np.ndarray | None:
         """The fixed check pose as a 4x4, or None while it is not decided."""
         if self.inspect_xyz is None:
@@ -146,10 +153,26 @@ class Stations:
                 if data.get(key) is not None:
                     data[key] = tuple(data[key])
             for key, value in data.items():
-                if not hasattr(st, key):
+                if key not in cls.__dataclass_fields__ or key == "calibrated":
                     raise ValueError(f"{taught}: unknown key {key!r}")
                 setattr(st, key, value)
-            st.calibrated = True
+            required = {"source_xy", "kit_xy", "reject_xy", "source_floor_z", "source_top_z", "kit_top_z", "reject_top_z"}
+            st.calibrated = required <= data.keys()
+            for key, value in data.items():
+                if value is None and key in {"inspect_xyz", "inspect_yaw", "inspect_quat", "observe_joints", "home_joints"}:
+                    continue
+                size = {"inspect_xyz": 3, "inspect_quat": 4, "observe_joints": 6, "home_joints": 6}.get(key)
+                if key.endswith("_xy"):
+                    size = 2
+                arr = np.asarray(value)
+                if arr.shape != (() if size is None else (size,)) or arr.dtype.kind not in "iuf" or not np.isfinite(arr).all():
+                    raise ValueError(f"{taught}: invalid {key}")
+            if st.inspect_quat is not None and not np.isclose(np.linalg.norm(st.inspect_quat), 1, atol=0.001):
+                raise ValueError("inspect_quat must be a unit quaternion")
+            if not (0 <= st.source_floor_z < st.source_top_z < st.hover_z <= st.travel_z
+                    and min(st.kit_top_z, st.reject_top_z, st.release_clearance_m) > 0
+                    and max(st.source_top_z, st.kit_top_z, st.reject_top_z) + st.release_clearance_m <= st.travel_z):
+                raise ValueError("inconsistent floor, rim, hover, release or travel heights")
         return st
 
 
@@ -164,11 +187,12 @@ class SafetyLimits:
 
 
 class Arm:
-    """Moves the robot. Everything goes through `_check`, so no command is sent for a path that was not verified."""
+    """Check sampled paths before dispatching moves to the cell."""
 
     def __init__(self, cell, stations: Stations, limits: SafetyLimits, prim=None, now=time.monotonic, sleep=time.sleep) -> None:
         self.cell, self.st, self.lim, self.prim = cell, stations, limits, prim
         self.now, self.sleep = now, sleep
+        self.guard: Callable[[], None] = lambda: None
         caps = cell.capabilities()
         self.jmin, self.jmax = np.array(caps["joint_min"], float), np.array(caps["joint_max"], float)
         s = cell.state()
@@ -192,17 +216,23 @@ class Arm:
 
     # -- checks
     def check_points(self, pts: np.ndarray, what: str) -> None:
+        if not np.isfinite(pts).all():
+            raise SafetyError(f"{what}: non-finite tool position")
         for p in pts:
             if p[2] < self.lim.min_tool_z - 1e-4:
                 raise SafetyError(f"{what}: tool z {p[2]:.3f} m is below the minimum {self.lim.min_tool_z:.3f} m")
             if self.lim.box_min is not None and (np.any(p < self.lim.box_min - 1e-3) or np.any(p > self.lim.box_max + 1e-3)):
                 raise SafetyError(f"{what}: tool at {np.round(p, 3).tolist()} leaves the workspace box")
 
-    def check_path(self, path, what: str) -> None:
+    def check_path(self, path, what: str) -> np.ndarray:
         arr = np.asarray(path)
+        if arr.ndim != 2 or arr.shape[1] != 6 or not np.isfinite(arr).all():
+            raise SafetyError(f"{what}: invalid joint path")
         if np.any(arr < self.jmin + 0.01) or np.any(arr > self.jmax - 0.01):
             raise SafetyError(f"{what}: a joint leaves its limits")
-        self.check_points(ik.sample_path_cartesian(path, self.offset), what)
+        points = ik.sample_path_cartesian(path, self.offset)
+        self.check_points(points, what)
+        return points
 
     # -- Cartesian line: IK verifies the whole straight path first, then the cell's own move_l runs it
     def line_to(self, xyz, yaw: float | None = None, what: str = "line", speed: float | None = None) -> None:
@@ -210,14 +240,15 @@ class Arm:
         goal = ik.tool_down_T(xyz, yaw)
         path = ik.plan_line(self.q(), goal, self.offset, self.jmin, self.jmax)  # raises IKError: unreachable / branch flip
         self.check_path(path, what)  # raises SafetyError: box, table, joint limits
+        self.guard()
         self.cell.move_l(ik.T_to_pose(goal), speed=speed or self.lim.line_speed)
 
     def preflight(self, source_xy=None, kit_xy=None, reject_xy=None) -> list[str]:
         """Every pose the run will visit, checked for reachability (tool down, fixed heading) from the current arm
         pose, for the given (e.g. camera-detected) box centres. Returns the problems found (empty = fine)."""
         st, q0, problems = self.st, self.q(), []
-        boxes = (("source", source_xy or st.source_xy, st.source_top_z), ("kit", kit_xy or st.kit_xy, st.kit_top_z),
-                 ("reject", reject_xy or st.reject_xy, st.reject_top_z))
+        boxes = (("source", st.source_xy if source_xy is None else source_xy, st.source_top_z), ("kit", st.kit_xy if kit_xy is None else kit_xy, st.kit_top_z),
+                 ("reject", st.reject_xy if reject_xy is None else reject_xy, st.reject_top_z))
         for name, xy, top in boxes:
             zs = [("travel", st.travel_z), ("release", top + st.release_clearance_m)]
             if name == "source":
@@ -229,9 +260,13 @@ class Arm:
                     self.check_points(ik.sample_path_cartesian([q], self.offset), f"{name} {what}")
                 except (ik.IKError, SafetyError) as exc:
                     problems.append(f"{name} {what} z={z:.3f}: {exc}")
+        if st.hover_z < st.transfer_min_z or st.travel_z < st.transfer_min_z:
+            problems.append("hover or travel below rim clearance")
         T = st.inspect_T()
         if T is not None:
             try:
+                if T[2, 3] < st.transfer_min_z:
+                    raise SafetyError("below rim clearance")
                 q = ik.solve(T, self.offset, q0, self.jmin, self.jmax)
                 self.check_points(ik.sample_path_cartesian([q], self.offset), "check position")
             except (ik.IKError, SafetyError) as exc:
@@ -282,13 +317,18 @@ class Arm:
         q0, q1 = self.q(), np.asarray(q1, float)
         n = max(2, math.ceil(float(np.max(np.abs(q1 - q0))) / 0.05))
         path = [q0 + (q1 - q0) * i / n for i in range(n + 1)]
-        self.check_path(path, what)  # the joint-space arc is sampled too, not only its end
+        points = self.check_path(path, what)
+        if np.min(points[:, 2]) < self.st.transfer_min_z - 1e-4:
+            raise SafetyError(f"{what}: joint transfer below rim clearance")
+        self.guard()
         self.cell.move_j(q1.tolist(), speed=self.lim.joint_move_speed)
 
     def home_joints(self) -> np.ndarray | None:
+        if self.st.home_joints is not None:
+            return np.array(self.st.home_joints)
         if self.prim is not None:
             return np.array(self.prim._poses["home"])
-        return None if self.st.home_joints is None else np.array(self.st.home_joints)
+        return None
 
     def home(self) -> None:
         q1 = self.home_joints()
@@ -297,10 +337,17 @@ class Arm:
         self.joint_to(q1, "home")
 
     # -- gripper
+    def require_grip(self, held: bool) -> None:
+        state = self.cell.gripper_state()
+        if state.get("busy") or state.get("grip_detected") is not held:
+            raise SafetyError("grasp lost or unconfirmed" if held else "empty gripper not confirmed")
+
     def gripper_open(self) -> None:
+        self.guard()
         self.cell.gripper_open()
 
     def gripper_close(self) -> dict:
+        self.guard()
         self.cell.gripper_close()
         return self.cell.gripper_state()
 
@@ -320,6 +367,7 @@ class Verdict:
     confidence: float
     decision: str  # "kit" | "reject" | "return_to_source"
     reason: str = ""
+    unavailable: bool = False
 
 
 class PickPolicy(Protocol):
@@ -339,6 +387,7 @@ class ScriptedPicker:
     def pick(self, color: str) -> PickResult:
         st, xy = self.arm.st, self.arm.tcp_xyz()[:2]  # straight down from wherever the hover pose is
         self.arm.gripper_open()
+        self.arm.require_grip(False)
         self.arm.line_to((*xy, self.grasp_z), what="pick: descend")
         g = self.arm.gripper_close()
         self.arm.line_to((*xy, self.lift_z or st.start_z), what="pick: lift")
@@ -350,16 +399,18 @@ class GrootPicker:
 
     Reads both cameras + joints + gripper, asks the server for a 16-step chunk, runs the first `execution_horizon`
     steps through the clamped servo (to_servo: joint limits, speed, lead, workspace box), closes the gripper when
-    the policy says so, and stops once the block is lifted (closed and the tool back above `lift_z`).
+    the policy says so, and stops once the block is lifted (closed and the tool raised by `lift_margin_m`).
     """
 
     PROMPT = "pick a {color} terminal block and lift it"
 
     def __init__(self, arm: Arm, policy, hz: float = 15.0, execution_horizon: int = 8, max_steps: int = 160,
-                 lift_margin_m: float = 0.03, now=time.monotonic, sleep=time.sleep, helpers=None) -> None:
+                 lift_margin_m: float = 0.03, sleep=time.sleep, helpers=None) -> None:
+        if execution_horizon <= 0 or max_steps <= 0 or not math.isfinite(hz) or hz <= 0 or not 0 < lift_margin_m < math.inf:
+            raise ValueError("invalid servo timing")
         self.arm, self.policy, self.hz, self.K = arm, policy, hz, execution_horizon
         self.max_steps, self.lift_margin = max_steps, lift_margin_m
-        self.now, self.sleep = now, sleep
+        self.sleep = sleep
         self.h = helpers  # groot_policy_client module (or a stand-in), imported lazily so tests need no pyzmq
 
     def _helpers(self):
@@ -374,38 +425,57 @@ class GrootPicker:
         box = None if arm.lim.box_min is None else (arm.lim.box_min, arm.lim.box_max)
         dt, task = 1.0 / self.hz, self.PROMPT.format(color=color)
         arm.gripper_open()
+        arm.require_grip(False)
         step, grip_cmd, closed_at_z = 0, 0.0, None
-        cell.servo_start()
+        servo_on = False
         try:
             while step < self.max_steps:
-                t0 = self.now()
+                arm.guard()
                 q = arm.q()
                 grip = h.gripper_01(cell)
                 action, _ = self.policy.get_action(h.build_obs(cell, q, grip, task))
-                chunk = np.asarray(action["arm"])[0]
-                gr = np.asarray(action["gripper"])[0, :, 0]
+                arm.guard()
+                joints, grips = np.asarray(action["arm"], float), np.asarray(action["gripper"], float)
+                n = min(self.K, self.max_steps - step)
+                if (joints.ndim != 3 or joints.shape != (1, joints.shape[1], 6) or joints.shape[1] < n
+                        or grips.shape != (1, joints.shape[1], 1)
+                        or not np.isfinite(joints).all() or not np.isfinite(grips).all()):
+                    raise SafetyError("invalid policy action")
+                # End the batch at the first close request, before any predicted lift.
+                if grip_cmd < 0.5:
+                    close = np.flatnonzero(grips[0, :n, 0] > 0.6)
+                    if close.size:
+                        n = int(close[0]) + 1
+                chunk, gr = joints[0, :n], grips[0, :n, 0]
                 if step == 0 and np.max(np.abs(chunk[0] - q)) > h.MAX_FIRST_STEP_RAD:
                     return PickResult(False, "policy's first action is far from the arm (out-of-distribution scene?)", step)
                 try:
-                    times, pts = h.to_servo(q, chunk[: self.K], dt, arm.jmin, arm.jmax, box, arm.offset)
+                    times, pts = h.to_servo(q, chunk, dt, arm.jmin, arm.jmax, box, arm.offset)
                 except RuntimeError as exc:
                     raise SafetyError(str(exc)) from exc
-                arm.check_points(ik.sample_path_cartesian([np.array(p) for p in pts], arm.offset), "policy path")
-                cell.servo(times, pts)
-                want = float(gr[min(self.K - 1, len(gr) - 1)])
-                if want > 0.6 and grip_cmd < 0.5:
-                    cell.servo_stop()  # gripper commands are refused while servoing? stop, grip, resume
-                    arm.gripper_close()
+                arm.check_path(pts, "policy path")
+                arm.guard()
+                if not servo_on:
                     cell.servo_start()
+                    servo_on = True
+                arm.guard()
+                cell.servo(times, pts)
+                # Servo batches are queued. Wait for the commanded endpoint before closing.
+                self.sleep(times[-1])
+                arm.guard()
+                if gr[-1] > 0.6 and grip_cmd < 0.5:
+                    arm.gripper_close()
                     grip_cmd, closed_at_z = 1.0, float(arm.tcp_xyz()[2])
-                self.sleep(max(0.0, self.K * dt - (self.now() - t0)))
-                step += self.K
+                step += n
                 if closed_at_z is not None and float(arm.tcp_xyz()[2]) >= closed_at_z + self.lift_margin:
                     break
         finally:
-            cell.servo_stop()
+            if servo_on:
+                cell.servo_stop()
         if closed_at_z is None:
             return PickResult(False, "policy never closed the gripper", step)
+        if float(arm.tcp_xyz()[2]) < closed_at_z + self.lift_margin and cell.gripper_state().get("grip_detected"):
+            raise SafetyError("policy ended holding a piece without confirming lift")
         held = bool(cell.gripper_state().get("grip_detected"))
         return PickResult(held, "" if held else "gripper closed on nothing", step)
 
@@ -418,8 +488,7 @@ class NullInspector:
 
 
 class HttpInspector:
-    """The Qwen inspection service (docs/defect-inspection.md). Fails safe: any error -> reject (a good block in the
-    reject bin is only noted by the judges, a bad block in the kit fails the try)."""
+    """Report infrastructure failures separately so the run can retry without discarding stock."""
 
     def __init__(self, cell, url: str = "http://127.0.0.1:8090", cameras=("cam1", "cam2"), timeout_s: float = 60.0) -> None:
         self.cell, self.url, self.cameras, self.timeout_s = cell, url, cameras, timeout_s
@@ -430,9 +499,12 @@ class HttpInspector:
 
             frames = [(cam, bytes(self.cell.image(cam))) for cam in self.cameras]
             r = dic.inspect_images(self.url, frames, needed_colors=needed, expected_color=expected_color, timeout_s=self.timeout_s)
-            return Verdict(str(r["color"]), bool(r["is_defective"]), float(r["confidence"]), str(r["decision"]), str(r.get("reason", "")))
+            if (type(r["is_defective"]) is not bool or type(r["confidence"]) not in (int, float)
+                    or not 0 <= r["confidence"] <= 1 or r["decision"] not in ("kit", "reject", "return_to_source")):
+                raise ValueError("malformed inspection response")
+            return Verdict(str(r["color"]), r["is_defective"], float(r["confidence"]), r["decision"], str(r.get("reason", "")))
         except Exception as exc:  # noqa: BLE001 - the inspector must never crash a run
-            return Verdict("unknown", True, 0.0, "reject", f"inspector failed ({type(exc).__name__}: {exc}); rejecting to be safe")
+            return Verdict("unknown", True, 0.0, "reject", f"inspector failed ({type(exc).__name__}: {exc})", unavailable=True)
 
 
 # ============================================================================= run
@@ -456,6 +528,7 @@ class Phase(str, Enum):
 class RunConfig:
     time_limit_s: float = 600.0  # the demo is 10 minutes
     max_picks: int = 24
+    max_resets: int = 2
     max_consecutive_misses: int = 3
     max_color_failures: int = 2  # a colour that failed this many times in a row is deprioritised
     max_box_shift_m: float = 0.06  # a detected box centre farther than this from its nominal place is not believed
@@ -532,12 +605,20 @@ class EventLog:
             self._f.close()
 
 
+class RunInterrupted(Exception):
+    """Cancellation or deadline reached, including during a blocking move."""
+
+
 class KittingRun:
     def __init__(self, arm: Arm, picker: PickPolicy, inspector: Inspector, need: dict[str, int], cfg: RunConfig | None = None,
                  log: EventLog | None = None, stop: threading.Event | None = None, clock=time.monotonic,
                  scenes=None, resetter=None) -> None:
         self.arm, self.picker, self.inspector = arm, picker, inspector
         self.cfg, self.log, self.stop, self.clock = cfg or RunConfig(), log or EventLog(None), stop or threading.Event(), clock
+        if not need or any(c not in STOCK or type(n) is not int or not 0 < n <= STOCK[c] for c, n in need.items()):
+            raise ValueError("invalid recipe")
+        if not math.isfinite(self.cfg.time_limit_s) or self.cfg.time_limit_s <= 0:
+            raise ValueError("invalid time limit")
         self.need = Counter(need)
         self.remaining = Counter(need)
         self.kit: Counter = Counter()
@@ -553,6 +634,8 @@ class KittingRun:
 
     # -- helpers
     def _set(self, phase: Phase, **info) -> None:
+        if phase not in (Phase.DONE, Phase.FAILED, Phase.STOPPED, Phase.NEEDS_RESET):
+            self._guard()
         self.phase = phase
         self.log.status(phase=phase.value, need=dict(self.need), kit=dict(self.kit), rejected=dict(self.rejected),
                         picks=self.picks, elapsed_s=round(self.clock() - self.t0, 1), **info)
@@ -574,7 +657,7 @@ class KittingRun:
             for name, xy, nominal in (("source", scene.source_xy, st.source_xy), ("kit", scene.kit_xy, st.kit_xy),
                                       ("reject", scene.reject_xy, st.reject_xy)):
                 d = float(np.linalg.norm(np.subtract(xy, nominal)))
-                if d > self.cfg.max_box_shift_m:
+                if np.shape(xy) != (2,) or not math.isfinite(d) or d > self.cfg.max_box_shift_m:
                     raise SafetyError(f"the {name} box is detected {d * 100:.0f} cm from where it should be: not believing it")
             problems = arm.preflight(scene.source_xy, scene.kit_xy, scene.reject_xy)
             if problems:
@@ -595,90 +678,164 @@ class KittingRun:
     def _drop_at(self, xy, top_z: float, what: str) -> None:
         st, arm = self.arm.st, self.arm
         arm.go((*xy, top_z + st.release_clearance_m), what)
+        arm.require_grip(True)
         arm.gripper_open()
-        arm.line_to((*xy, st.travel_z), what=f"{what}: retreat")
+        arm.require_grip(False)
 
-    # -- the loop
+    def _interruption(self):
+        if self.stop.is_set():
+            return "stop requested"
+        if self.clock() - self.t0 >= self.cfg.time_limit_s:
+            return "time limit"
+        return None
+
+    def _guard(self):
+        reason = self._interruption()
+        if reason:
+            raise RunInterrupted(reason)
+
+    def _watch(self, finished):
+        # cell-api uses a separate socket per call, so stop can interrupt a blocking move.
+        while not finished.wait(0.05):
+            if self._interruption():
+                self._halt()
+                return
+
+    def _halt(self):
+        with self._halt_lock:
+            if self._halted:
+                return
+            self._halted = True
+            for name in ("stop", "gripper_stop"):
+                command = getattr(self.arm.cell, name, None)
+                if command is not None:
+                    try:
+                        command()
+                    except Exception as exc:
+                        self._stop_errors.append(f"{name}: {exc}")
+
     def run(self) -> RunResult:
-        cfg, misses, unreliable = self.cfg, 0, 0
-        self.log.event("start", need=dict(self.need))
+        self.t0 = self.clock()
+        self._halt_lock = threading.Lock()
+        self._halted, self._stop_errors = False, []
+        finished = threading.Event()
+        watcher = threading.Thread(target=self._watch, args=(finished,), daemon=True)
+        old_guard, self.arm.guard = self.arm.guard, self._guard
+        watcher.start()
         try:
+            self.log.event("start", need=dict(self.need))
+            self._guard()
             self.arm.ready()
-            if cfg.require_inspect_pose and self.arm.st.inspect_xyz is None:
+            self.arm.require_grip(False)
+            if self.cfg.require_inspect_pose and self.arm.st.inspect_xyz is None:
                 raise SafetyError("the check position is not decided yet (config/stations.json: inspect_xyz)")
-            while sum(self.remaining.values()) > 0:
-                if self.stop.is_set():
-                    return self._end(Phase.STOPPED, False, "stop requested")
-                if self.clock() - self.t0 > cfg.time_limit_s:
-                    return self._end(Phase.FAILED, False, "time limit")
-                if self.picks >= cfg.max_picks or misses >= cfg.max_consecutive_misses:
-                    return self._end(Phase.FAILED, False, "too many failed picks" if misses else "pick limit")
+            return self._loop()
+        except (KeyboardInterrupt, Exception) as exc:
+            self._halt()
+            if isinstance(exc, KeyboardInterrupt):
+                reason = "interrupted"
+            elif isinstance(exc, RunInterrupted):
+                reason = str(exc)
+            else:
+                reason = self._interruption()
+            if not reason:
+                kind = "safety" if isinstance(exc, SafetyError) else "ik" if isinstance(exc, ik.IKError) else type(exc).__name__
+                reason = f"{kind}: {exc}"
+            phase = Phase.STOPPED if reason in ("interrupted", "stop requested") else Phase.FAILED
+            if self._stop_errors:
+                reason += "; stop unconfirmed: " + "; ".join(self._stop_errors)
+            self.log.event("abort", why=reason)
+            return self._end(phase, False, reason)
+        finally:
+            finished.set()
+            watcher.join()
+            self.arm.guard = old_guard
 
-                scene = self.scene = self._observe()
-                if not scene.reliable:
-                    unreliable += 1
-                    if unreliable >= cfg.max_unreliable_views:
-                        return self._end(Phase.FAILED, False, "perception unreliable: " + "; ".join(scene.notes))
+    def _loop(self) -> RunResult:
+        cfg, misses, unreliable, resets = self.cfg, 0, 0, 0
+        while sum(self.remaining.values()) > 0:
+            self._guard()
+            if self.picks >= cfg.max_picks:
+                return self._end(Phase.FAILED, False, "pick limit")
+
+            scene = self.scene = self._observe()
+            self._guard()
+            if not scene.reliable:
+                unreliable += 1
+                if unreliable >= cfg.max_unreliable_views:
+                    return self._end(Phase.FAILED, False, "perception unreliable: " + "; ".join(scene.notes))
+                continue
+            unreliable = 0
+
+            self._set(Phase.CHOOSE)
+            choice = choose_color(self.remaining, scene.counts, self.failures, cfg.max_color_failures)
+            if choice is None or misses >= cfg.max_consecutive_misses:
+                why = "too many failed picks" if misses >= cfg.max_consecutive_misses else "no needed colour visible"
+                self._set(Phase.NEEDS_RESET, seen=dict(scene.counts))
+                self.log.event("needs_reset", reason=why, seen=dict(scene.counts), need=dict(self.remaining))
+                self._guard()
+                if resets < cfg.max_resets and self.resetter.reset(scene):
+                    resets += 1
+                    misses = 0
+                    self.failures.clear()
                     continue
-                unreliable = 0
+                return self._end(Phase.NEEDS_RESET, False, f"needs reset: {why} (seen {dict(scene.counts)})")
+            color, why = choice
+            self.log.event("choose", color=color, why=why)
 
-                self._set(Phase.CHOOSE)
-                choice = choose_color(self.remaining, scene.counts, self.failures, cfg.max_color_failures)
-                if choice is None:
-                    self._set(Phase.NEEDS_RESET, seen=dict(scene.counts))
-                    self.log.event("needs_reset", seen=dict(scene.counts), need={c: n for c, n in self.remaining.items() if n > 0})
-                    if self.resetter.reset(scene):
-                        continue
-                    return self._end(Phase.NEEDS_RESET, False,
-                                     f"needs reset: no needed colour visible in the grey box (seen {dict(scene.counts)}, "
-                                     f"still need {dict((c, n) for c, n in self.remaining.items() if n > 0)})")
-                color, why = choice
-                self.log.event("choose", color=color, why=why)
-
-                self._hover(scene)
-                self._set(Phase.PICK, target=color)
-                self.picks += 1
+            self._hover(scene)
+            self._set(Phase.PICK, target=color)
+            self.picks += 1
+            self._guard()
+            self.arm.require_grip(False)
+            res = self.picker.pick(color)
+            self.log.event("pick", target=color, ok=res.ok, reason=res.reason, steps=res.steps)
+            self._guard()
+            self.arm.require_grip(res.ok)
+            self._hover(scene)  # always back above the grey box centre after the VLA
+            if not res.ok:
+                misses += 1
+                self.failures[color] += 1
                 self.arm.gripper_open()
-                res = self.picker.pick(color)
-                self.log.event("pick", target=color, ok=res.ok, reason=res.reason, steps=res.steps)
-                self._hover(scene)  # always back above the grey box centre after the VLA
-                if not res.ok:
-                    misses += 1
-                    self.failures[color] += 1
-                    self.arm.gripper_open()
-                    continue  # retry: observe again, choose again
-                misses = 0
-                self.failures.clear()
+                continue  # retry: observe again, choose again
+            misses = 0
+            self.failures.pop(color, None)
 
-                needed = [c for c, n in self.remaining.items() if n > 0]
-                self._set(Phase.INSPECT, target=color)
-                self._inspect_pose()
+            needed = [c for c, n in self.remaining.items() if n > 0]
+            self._set(Phase.INSPECT, target=color)
+            self.arm.require_grip(True)
+            self._inspect_pose()
+            self._guard()
+            self.arm.require_grip(True)
+            v = self.inspector.inspect(color, needed)
+            self._guard()
+            self.arm.require_grip(True)
+            if v.unavailable or (not v.is_defective and v.confidence < 0.70):
+                self.log.event("inspect_retry", reason=v.reason)
+                self._guard()
                 v = self.inspector.inspect(color, needed)
-                self.log.event("inspect", target=color, color=v.color, defective=v.is_defective, conf=round(v.confidence, 2),
-                               decision=v.decision, reason=v.reason)
-                self._place(v, scene)
-                self._hover(scene)  # and back to the grey box centre
-            return self._end(Phase.DONE, True, "kit complete")
-        except KeyboardInterrupt:
-            self._emergency("Ctrl-C")
-            return self._end(Phase.STOPPED, False, "interrupted")
-        except SafetyError as exc:
-            self._emergency(str(exc))
-            return self._end(Phase.FAILED, False, f"safety: {exc}")
-        except ik.IKError as exc:
-            self._emergency(str(exc))
-            return self._end(Phase.FAILED, False, f"ik: {exc}")
+                self._guard()
+                self.arm.require_grip(True)
+                if v.unavailable:
+                    raise SafetyError(v.reason or "inspection unavailable")
+            self.log.event("inspect", target=color, color=v.color, defective=v.is_defective, conf=round(v.confidence, 2),
+                           decision=v.decision, reason=v.reason)
+            self._place(v, scene)
+            self._hover(scene)  # and back to the grey box centre
+        self._guard()
+        return self._end(Phase.DONE, True, "kit complete")
 
     def _place(self, v: Verdict, scene) -> None:
         st, color = self.arm.st, (v.color if v.color in COLORS else None)
-        if v.decision == "kit" and color is not None and self.remaining[color] > 0 and not v.is_defective:
+        clean = color is not None and v.is_defective is False and 0.70 <= v.confidence <= 1.0
+        if clean and v.decision == "kit" and self.remaining[color] > 0:
             self._set(Phase.PLACE_KIT, color=color)
             self._drop_at(scene.kit_xy, st.kit_top_z, "kit")
             self.kit[color] += 1
             self.remaining[color] -= 1
             self.stock[color] -= 1
             self.log.event("placed", where="kit", color=color)
-        elif v.decision == "return_to_source" and not v.is_defective and color is not None:
+        elif clean and v.decision in ("kit", "return_to_source"):
             self._set(Phase.RETURN_SOURCE, color=color)
             self._drop_at(scene.source_xy, st.source_top_z, "return")
             self.log.event("placed", where="source", color=color)
@@ -690,12 +847,8 @@ class KittingRun:
                 self.stock[color] -= 1
             self.log.event("placed", where="reject", color=color or "unknown")
 
-    def _emergency(self, why: str) -> None:
-        self.log.event("abort", why=why)
-        try:
-            self.arm.cell.stop()
-        except Exception as exc:  # noqa: BLE001
-            self.log.event("stop_failed", error=str(exc))
+        # Commit a confirmed release before retreat, even if the retreat then fails.
+        self.arm.line_to((*self.arm.tcp_xyz()[:2], st.travel_z), what="retreat")
 
     def _end(self, phase: Phase, ok: bool, reason: str) -> RunResult:
         self._set(phase, reason=reason)
@@ -707,12 +860,16 @@ class KittingRun:
 # ============================================================================= CLI
 def load_box(arg) -> tuple[np.ndarray, np.ndarray] | None:
     if arg:
-        return np.array(arg[:3]), np.array(arg[3:])
-    f = REPO / "config" / "workspace_box.json"
-    if f.exists():
+        lo, hi = np.array(arg[:3]), np.array(arg[3:])
+    else:
+        f = REPO / "config" / "workspace_box.json"
+        if not f.exists():
+            return None
         d = json.loads(f.read_text())
-        return np.array(d["min"]), np.array(d["max"])
-    return None
+        lo, hi = np.array(d["min"]), np.array(d["max"])
+    if lo.shape != (3,) or hi.shape != (3,) or not np.isfinite([lo, hi]).all() or np.any(lo >= hi):
+        raise ValueError("invalid workspace bounds")
+    return lo, hi
 
 
 def main(argv=None) -> int:
@@ -732,6 +889,10 @@ def main(argv=None) -> int:
     ap.add_argument("--time-limit", type=float, default=600.0)
     ap.add_argument("--run-dir", default=None, help="default runs/<timestamp>")
     args = ap.parse_args(argv)
+    if args.execute and (args.sim or args.picker != "groot" or args.inspector != "http"):
+        ap.error("--execute requires the live GR00T picker and HTTP inspector")
+    if not math.isfinite(args.time_limit) or args.time_limit <= 0:
+        ap.error("--time-limit must be finite and positive")
 
     try:
         need = parse_instruction(args.instruction)
@@ -764,10 +925,10 @@ def main(argv=None) -> int:
             if box is None:
                 sys.exit("no workspace box: run scripts/measure_workspace.py first (or --box). Refusing to move the arm.")
             if not stations.calibrated:
-                sys.exit("config/stations.json is missing: the bin positions are still the sim twin's. Teach them first (docs/pipeline.md).")
+                sys.exit("config/stations.json is missing or incomplete: the bin positions are still the sim twin's. Teach them first (docs/pipeline.md).")
             if stations.inspect_xyz is None:
                 sys.exit("the check position is not decided yet: set inspect_xyz (and inspect_yaw) in config/stations.json.")
-            if args.vision == "none" or (args.vision == "auto" and not HOMOGRAPHY_FILE.exists()):
+            if args.vision == "none" or not HOMOGRAPHY_FILE.exists():
                 sys.exit("no camera calibration: run scripts/calibrate_overhead.py first. Refusing to move the arm.")
             if input("Someone at the emergency stop and the area clear? Enter to start, anything else + Enter quits: ").strip():
                 return 0
@@ -778,7 +939,7 @@ def main(argv=None) -> int:
             cell = FakeCell(live.state()["position"], real=live)
             print("DRY RUN: reads the live cell (state, cameras, policy); every motion is simulated, nothing is sent.")
         try:
-            from scripts.motion_primitives import MotionPrimitives  # noqa: PLC0415
+            from motion_primitives import MotionPrimitives  # noqa: PLC0415
 
             prim = MotionPrimitives(cell)
         except ImportError:
@@ -787,7 +948,7 @@ def main(argv=None) -> int:
     limits = SafetyLimits(None if box is None else box[0], None if box is None else box[1])
     arm = Arm(cell, stations, limits, prim)
     if args.picker == "groot":
-        from groot_zmq_client import PolicyClient  # noqa: PLC0415
+        from groot_policy_client import PolicyClient  # noqa: PLC0415
 
         host, port = args.groot_server.rsplit(":", 1)
         policy = PolicyClient(host=host, port=int(port), timeout_ms=5000, api_token=os.environ.get("GROOT_API_TOKEN"))

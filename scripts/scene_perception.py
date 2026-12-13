@@ -40,6 +40,8 @@ class PixelToTable:
 
     def __init__(self, H: np.ndarray) -> None:
         self.H = np.asarray(H, dtype=float)
+        if self.H.shape != (3, 3) or not np.isfinite(self.H).all() or np.linalg.matrix_rank(self.H) != 3:
+            raise ValueError("invalid overhead homography")
         self.Hinv = np.linalg.inv(self.H)
 
     @classmethod
@@ -53,7 +55,7 @@ class PixelToTable:
             A.append([-u, -v, -1, 0, 0, 0, u * x, v * x, x])
             A.append([0, 0, 0, -u, -v, -1, u * y, v * y, y])
         _, s, Vt = np.linalg.svd(np.array(A))
-        if s[-2] < 1e-9:
+        if s[7] < 1e-9:
             raise ValueError("the points are collinear or duplicated: spread them over the table")
         H = Vt[-1].reshape(3, 3)
         return cls(H / H[2, 2])
@@ -187,7 +189,7 @@ class Scene:
     reject_xy: tuple[float, float]
     counts: Counter  # pieces seen in the source box, by colour
     notes: list = field(default_factory=list)  # what could not be detected (the caller decides what to do)
-    reliable: bool = True  # False: the crate was not found / does not look like the crate, so `counts` and `source_xy` are guesses
+    reliable: bool = True  # All three boxes must be detected before picking.
 
 
 class SceneSource(Protocol):
@@ -260,7 +262,7 @@ class CameraScene:
             counts = count_pieces(img, rect, cfg)
         else:
             out["source"] = tuple(self.st.source_xy)
-        return Scene(out["source"], out["kit"], out["reject"], counts, notes, reliable)
+        return Scene(out["source"], out["kit"], out["reject"], counts, notes, reliable and not notes)
 
 
 # ----------------------------------------------------------------------------- CLI: look at a saved frame
