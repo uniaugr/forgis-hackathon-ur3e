@@ -485,6 +485,9 @@ def detect_bins_global(
 
     hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
     grey_mask = cv2.bitwise_and(_clean(_range(hsv, cfg.grey), 5), ws_mask)
+    # Exclude the grey UR3 base pedestal around (0, 0) so it never merges into the grey crate hull.
+    base_px = px((0.0, 0.0), 0.0)
+    cv2.circle(grey_mask, (int(round(base_px[0])), int(round(base_px[1]))), int(round(0.16 * one_m_px)), 0, -1)
     found_crate = _largest_hull_rect(grey_mask, 0.02 * grey_mask.size)
     crate_ok = found_crate is not None
     crate_rect = None
@@ -508,10 +511,10 @@ def detect_bins_global(
 
     outside_crate = ws_mask.copy()
     if crate_ok and crate_rect is not None:
-        # Exclude the crate interior (+1% border) so blue blocks inside the crate aren't mistaken for the reject bin,
-        # without masking adjacent kit/reject bins touching the outer grey crate wall.
-        expanded = (crate_rect[0], (crate_rect[1][0] * 1.01, crate_rect[1][1] * 1.01), crate_rect[2])
-        cv2.fillPoly(outside_crate, [np.intp(cv2.boxPoints(expanded))], 0)
+        # Exclude only the crate interior (88% of outer rim) so blue blocks inside the crate aren't mistaken
+        # for the blue reject bin, without masking adjacent bins touching the outer grey crate wall.
+        inner = (crate_rect[0], (crate_rect[1][0] * 0.88, crate_rect[1][1] * 0.88), crate_rect[2])
+        cv2.fillPoly(outside_crate, [np.intp(cv2.boxPoints(inner))], 0)
 
     out: dict[str, tuple[float, float]] = {}
     if crate_ok and crate_rect is not None:
