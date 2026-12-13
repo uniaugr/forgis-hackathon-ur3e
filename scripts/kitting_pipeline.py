@@ -464,18 +464,31 @@ class VisionIKPicker:
         return None
 
     @staticmethod
-    def _fingers_clear(target, yaw: float, all_pieces, source_xy) -> tuple[bool, bool]:
-        """Check whether the open gripper finger pads (±47 mm along tool +Y = (sin(yaw), -cos(yaw)))
-        avoid hitting any neighbor piece (any colour) or the grey crate walls."""
+    def _fingers_clear(target, yaw: float, all_pieces, source_xy, nominal_xy=None) -> tuple[bool, bool, float]:
+        """Check whether the full open gripper finger housings (±62 mm along tool +Y, ±15 mm along tool +X)
+        stay conservatively inside the grey crate walls and clear of neighboring pieces (any colour)."""
         ux, uy = math.sin(yaw), -math.cos(yaw)
+        vx, vy = math.cos(yaw), math.sin(yaw)
+        outer_span, side_pad = 0.062, 0.015
+        corners = (
+            (target.xy[0] + s1 * outer_span * ux + s2 * side_pad * vx,
+             target.xy[1] + s1 * outer_span * uy + s2 * side_pad * vy)
+            for s1 in (1.0, -1.0)
+            for s2 in (1.0, -1.0)
+        )
+        corners = tuple(corners)
+        # Crate inner floor half-extents are ~0.115 m (X) x 0.165 m (Y); enforce >=15-20 mm extra wall buffer.
+        centres = [source_xy] if nominal_xy is None else [source_xy, nominal_xy]
+        wall_margin = min(
+            min(0.100 - abs(fx - cx), 0.145 - abs(fy - cy))
+            for cx, cy in centres
+            for fx, fy in corners
+        )
+        wall_clear = wall_margin >= 0.0
         half_open = 0.047
         pads = (
             (target.xy[0] + half_open * ux, target.xy[1] + half_open * uy),
             (target.xy[0] - half_open * ux, target.xy[1] - half_open * uy),
-        )
-        wall_clear = all(
-            abs(fx - source_xy[0]) <= 0.105 and abs(fy - source_xy[1]) <= 0.155
-            for fx, fy in pads
         )
         neighbor_clear = True
         for other in all_pieces:
@@ -484,7 +497,7 @@ class VisionIKPicker:
             if any(math.hypot(other.xy[0] - fx, other.xy[1] - fy) < 0.046 for fx, fy in pads):
                 neighbor_clear = False
                 break
-        return neighbor_clear, wall_clear
+        return neighbor_clear, wall_clear, wall_margin
 
     def _select_candidate(self, color: str):
         pieces = getattr(self._scene, "pieces", ()) if self._scene is not None else ()
@@ -496,13 +509,13 @@ class VisionIKPicker:
         q_now = arm.q()
         cur_yaw = ik.tool_yaw(arm.tcp_T()) if arm.is_tool_down() else st.yaw
         grasp_z = self._effective_grasp_z()
-        # Evaluate both narrow-axis (target.yaw / +pi) and wide-axis (+-pi/2) grasps so open fingers (±47 mm)
-        # can rotate away from neighboring blocks or crate walls instead of landing on top of them.
+        # Evaluate both narrow-axis (target.yaw / +pi) and wide-axis (+-pi/2) grasps so open fingers (±62 mm outer)
+        # stay conservatively inside crate walls and rotate away from neighboring blocks.
         candidates = []
         for p in matching:
             dx = abs(p.xy[0] - source_xy[0])
             dy = abs(p.xy[1] - source_xy[1])
-            in_edge_zone = dx > 0.075 or dy > 0.105
+            in_edge_zone = dx > 0.065 or dy > 0.095
             failed = self._failed_near(color, p.xy)
             dist = math.hypot(dx, dy)
             narrow_yaws = sorted(
@@ -515,7 +528,9 @@ class VisionIKPicker:
             )
             yaw_options = [(y, False) for y in narrow_yaws] + [(y, True) for y in wide_yaws] + [(st.yaw, True)]
             for yaw, is_wide in yaw_options:
-                neighbor_clear, wall_clear = self._fingers_clear(p, yaw, pieces, source_xy)
+                neighbor_clear, wall_clear, wall_margin = self._fingers_clear(
+                    p, yaw, pieces, source_xy, nominal_xy=st.source_xy
+                )
                 both_clear = neighbor_clear and wall_clear
                 if self.reject_blocked and not both_clear:
                     continue
@@ -524,8 +539,9 @@ class VisionIKPicker:
                     not wall_clear,
                     not neighbor_clear,
                     failed,
-                    is_wide,
                     in_edge_zone,
+                    is_wide,
+                    -round(wall_margin, 3),
                     dist,
                     p.estimated_count > 1,
                     abs(float(ik.wrap_pi(yaw - cur_yaw))),
@@ -1345,15 +1361,15 @@ class VisionScrambler:
             if dist < 0.02:
                 continue
             unit_in = delta / dist
-            # Try starting slightly behind the piece (1.5 cm outward) to hook it, then directly on top, then slightly inward.
-            for off_m in (-0.015, 0.0, 0.012):
+            # Prefer starting on top of or slightly inward from the piece (never pushing outward into crate walls).
+            for off_m in (0.0, 0.012, -0.010):
                 start_xy = p_xy + unit_in * off_m
-                # Keep start point comfortably inside both detected and nominal crate inner bounds so fingers never hit walls.
+                # Keep start point conservatively inside both detected and nominal crate inner bounds (>=3 cm wall buffer).
                 if (
-                    abs(start_xy[0] - centre[0]) > 0.090
-                    or abs(start_xy[1] - centre[1]) > 0.130
-                    or abs(start_xy[0] - st.source_xy[0]) > 0.095
-                    or abs(start_xy[1] - st.source_xy[1]) > 0.135
+                    abs(start_xy[0] - centre[0]) > 0.085
+                    or abs(start_xy[1] - centre[1]) > 0.125
+                    or abs(start_xy[0] - st.source_xy[0]) > 0.085
+                    or abs(start_xy[1] - st.source_xy[1]) > 0.125
                 ):
                     continue
                 rem = float(np.linalg.norm(centre - start_xy))

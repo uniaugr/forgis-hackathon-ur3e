@@ -1365,4 +1365,20 @@ def test_vision_picker_backs_off_gracefully_on_soft_wrench_contact():
     assert arm.tcp_xyz()[2] == pytest.approx(st.hover_z, abs=1e-3)
 
 
+def test_vision_picker_rejects_wall_hugging_piece_to_prevent_finger_wall_hits():
+    st, cell, arm = make(grasp_results=[True])
+    sx, sy = st.source_xy
+    # Piece at (+7.5 cm X, +11.0 cm Y): open finger outer housing (±62 mm) would hit crate walls at any yaw.
+    wall_blue = sp.PieceTarget("blue", (sx + 0.075, sy + 0.110), 0.0, 1000.0, 1)
+    scene = sp.Scene(st.source_xy, st.kit_xy, st.reject_xy, C(blue=1), [], True, (wall_blue,))
+    picker = kp.VisionIKPicker(arm, reject_blocked=True)
+    picker.set_scene(scene)
+    arm.go((*st.source_xy, st.hover_z), "hover")
+    res = picker.pick("blue")
+    assert not res.ok
+    # Must refuse before any descent move_l.
+    assert not any(cmd == "move_l" and pose[2] < st.hover_z - 0.01 for cmd, pose in cell.log)
+
+
+
 
