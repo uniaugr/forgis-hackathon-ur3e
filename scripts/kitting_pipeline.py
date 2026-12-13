@@ -356,10 +356,14 @@ class Arm:
         return w is not None and math.isfinite(w) and 0.020 <= float(w) <= 0.080
 
     def require_grip(self, held: bool) -> None:
-        state = self.cell.gripper_state()
-        is_held = self._gripper_holding(state) if held else bool(state.get("grip_detected"))
-        if state.get("busy") or is_held is not held:
-            raise SafetyError("grasp lost or unconfirmed" if held else "empty gripper not confirmed")
+        for attempt in range(1 if held else 4):
+            state = self.cell.gripper_state()
+            is_held = self._gripper_holding(state) if held else bool(state.get("grip_detected"))
+            if not state.get("busy") and is_held is held:
+                return
+            if not held and attempt < 3:
+                self.sleep(0.1)
+        raise SafetyError("grasp lost or unconfirmed" if held else "empty gripper not confirmed")
 
     def gripper_open(self) -> None:
         self.guard()
