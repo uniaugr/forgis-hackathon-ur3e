@@ -1148,6 +1148,7 @@ class RunConfig:
     observe_at_hover: bool = False  # True: observe/count pieces from hover over grey box (e.g. wrist cam1)
     reset_on_error: bool = False  # True: on non-interrupt fault, drop held piece over crate and park home
     recover_protective_stop: bool = False  # True: call cell.recover() before safe reset when mode == 'protective_stop'
+    recover_retry_delay_s: float = 2.0  # UR enforces a 5 s unlock cooldown after protective_stop
 
 
 @dataclass
@@ -1520,8 +1521,21 @@ class KittingRun:
             mode = state.get("mode")
             if mode == "protective_stop" and self.cfg.recover_protective_stop:
                 self.log.event("reset_recover", from_mode=mode)
-                cell.recover()
-                time.sleep(0.5)
+                last_exc: Exception | None = None
+                for attempt in range(4):
+                    try:
+                        cell.recover()
+                        last_exc = None
+                        break
+                    except Exception as rec_exc:
+                        last_exc = rec_exc
+                        if attempt == 3 or self.stop.wait(self.cfg.recover_retry_delay_s):
+                            break
+                if last_exc is not None:
+                    raise last_exc
+                self.stop.wait(0.5)
+                if self.stop.is_set():
+                    return
                 state = cell.state()
                 mode = state.get("mode")
             if mode != "ready":
@@ -1529,7 +1543,12 @@ class KittingRun:
                 return
             # Lift straight up off contact before any lateral move.
             if arm.is_tool_down() and arm.tcp_xyz()[2] < st.hover_z - 0.01:
-                arm.line_to((*arm.tcp_xyz()[:2], st.hover_z), yaw=ik.tool_yaw(arm.tcp_T()), what="reset: lift off contact")
+                old_min_z = arm.lim.min_tool_z
+                arm.lim.min_tool_z = min(old_min_z, float(arm.tcp_xyz()[2]) - 0.002)
+                try:
+                    arm.line_to((*arm.tcp_xyz()[:2], st.hover_z), yaw=ik.tool_yaw(arm.tcp_T()), what="reset: lift off contact")
+                finally:
+                    arm.lim.min_tool_z = old_min_z
             gs = cell.gripper_state()
             w = gs.get("width")
             holding = bool(gs.get("grip_detected")) or (w is not None and math.isfinite(w) and 0.004 <= float(w) <= 0.080)

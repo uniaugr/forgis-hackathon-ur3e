@@ -1286,3 +1286,31 @@ def test_grasp_lost_returning_to_hover_retries_instead_of_aborting():
     assert res.success, res.reason
     assert dropped_once["done"] and res.picks == 2 and res.kit == {"blue": 1}
 
+
+def test_safe_reset_retries_recover_after_ur_cooldown():
+    st, cell, arm = make()
+    attempts = {"n": 0}
+    orig_recover = cell.recover
+
+    def delayed_recover():
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise CellError("refused: protective stop 1.6 s ago: UR unlocks it only after 5 s")
+        return orig_recover()
+
+    cell.recover = delayed_recover
+
+    class ProtectiveStopInspector:
+        def inspect(self, color, needed):
+            cell.mode = "protective_stop"
+            raise CellError("protective stop")
+
+    cfg = kp.RunConfig(reset_on_error=True, recover_protective_stop=True, recover_retry_delay_s=0.01)
+    res = kp.KittingRun(arm, kp.ScriptedPicker(arm), ProtectiveStopInspector(), {"blue": 1}, cfg=cfg).run()
+    assert not res.success
+    assert attempts["n"] == 3
+    assert cell.mode == "ready"
+    assert not cell.holding and cell.width > 0.08
+    assert np.allclose(cell.q, HOME, atol=1e-3)
+
+
