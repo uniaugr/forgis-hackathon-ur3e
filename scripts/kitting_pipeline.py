@@ -181,7 +181,7 @@ class Stations:
 class SafetyLimits:
     box_min: np.ndarray | None = None  # workspace box (config/workspace_box.json), tool tip, base frame
     box_max: np.ndarray | None = None
-    min_tool_z: float = 0.004
+    min_tool_z: float = 0.002
     joint_move_speed: float = 0.5  # rad/s for move_j transfers
     line_speed: float = 0.10  # m/s for move_l paths
 
@@ -434,7 +434,7 @@ class VisionIKPicker:
         self._scene = scene
 
     def _effective_grasp_z(self) -> float:
-        z = 0.008 if self.grasp_z is None else float(self.grasp_z)
+        z = 0.003 if self.grasp_z is None else float(self.grasp_z)
         return max(z, self.arm.lim.min_tool_z + 0.001)
 
     def _failed_near(self, color: str, xy: tuple[float, float]) -> bool:
