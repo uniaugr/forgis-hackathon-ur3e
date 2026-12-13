@@ -2,6 +2,14 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
+## 2026-12-13 — Vision-IK fallback picker and VLA circuit-breaker (joseph/pipeline-shell)
+- Added `PieceTarget` and `locate_pieces()` in `scripts/scene_perception.py` so `CameraScene.observe_image()` outputs base-frame `(x, y)` and narrow-axis pinch yaw for every detected piece in the grey box (`Scene.pieces`).
+- Added `VisionIKPicker` and `FallbackPicker` in `scripts/kitting_pipeline.py`:
+  - `VisionIKPicker` ranks isolated reachable candidates near the crate centre, skips spots that missed earlier, verifies full transit-to-grasp IK and workspace safety before moving, aligns jaws across the block's narrow axis, and runs a slow verified straight-line pick.
+  - `FallbackPicker` (`--picker auto`, default, or `--picker groot --fallback vision`) recovers cleanly to hover and delegates to `VisionIKPicker` on VLA grasp failures or inference outages, switching permanently after `--vla-fallback-after` consecutive VLA failures (default 2) while always propagating `SafetyError`, `CellError`, `IKError`, and `RunInterrupted`.
+  - `--picker vision` also runs pure Vision-IK directly without requiring a GR00T server.
+- Added 5 regression tests (including full-lift reachability filtering and fatal-error propagation); 127 tests pass.
+
 ## 2026-12-13 — Align kitting shell with live `groot-inference` VLA and real `UR3_1` cell (joseph/pipeline-shell)
 - Verified read-only against live `UR3_1` (`192.168.252.40:5560`), live `groot-inference:5558` (`ur3_strict_2k/checkpoint-2000`), and the `ur3_strict` dataset.
 - Fixed camera framing in `scripts/groot_policy_client.py` (`format_camera_frame` / `as_recorded`: `cam2` `2840x2840` -> centred `2240x1680` ROI -> `640x480`; `cam1` `1280x720` -> centred `960x720` -> `640x480`) and parallelised camera grabs (~0.41 s).

@@ -150,9 +150,18 @@ def detect_box(img_bgr, hsv_range, expected_px=None, radius_px=None, min_frac=0.
     return None if found is None else (float(found[0][0][0]), float(found[0][0][1]), found[1])
 
 
-def count_pieces(img_bgr, crate_rect, cfg: VisionConfig) -> Counter:
-    """Pieces per colour inside the crate rectangle (from cv2.minAreaRect, pixels). Self-scaling: the crate's known
-    outer size gives pixels per metre, so no camera intrinsics are needed."""
+@dataclass(frozen=True)
+class PieceTarget:
+    """One segmented piece (or touching clump) inside the source crate, in robot base-frame coordinates."""
+
+    color: str
+    xy: tuple[float, float]
+    yaw: float  # tool-down heading aligning fingers to pinch across the narrow axis
+    area_px: float
+    estimated_count: int = 1
+
+
+def _piece_masks_and_roi(img_bgr, crate_rect, cfg: VisionConfig):
     import cv2
 
     (cx, cy), (w, h), ang = crate_rect
@@ -168,6 +177,15 @@ def count_pieces(img_bgr, crate_rect, cfg: VisionConfig) -> Counter:
         "beige": _range(hsv, cfg.beige),
         "black": cv2.inRange(hsv, np.array([0, 0, 0]), np.array([179, 110, cfg.black_v_max])),
     }
+    return roi, masks, px_per_m
+
+
+def count_pieces(img_bgr, crate_rect, cfg: VisionConfig) -> Counter:
+    """Pieces per colour inside the crate rectangle (from cv2.minAreaRect, pixels). Self-scaling: the crate's known
+    outer size gives pixels per metre, so no camera intrinsics are needed."""
+    import cv2
+
+    roi, masks, px_per_m = _piece_masks_and_roi(img_bgr, crate_rect, cfg)
     counts: Counter = Counter()
     min_px = cfg.min_blob_px_frac * roi.size
     for color, m in masks.items():
@@ -181,6 +199,39 @@ def count_pieces(img_bgr, crate_rect, cfg: VisionConfig) -> Counter:
     return counts
 
 
+def locate_pieces(img_bgr, crate_rect, p2t: PixelToTable, cfg: VisionConfig) -> tuple[PieceTarget, ...]:
+    """Return base-frame (x, y) and narrow-axis pinch yaw for every segmented piece inside the crate."""
+    import cv2
+
+    h_img, w_img = img_bgr.shape[:2]
+    roi, masks, px_per_m = _piece_masks_and_roi(img_bgr, crate_rect, cfg)
+    min_px = cfg.min_blob_px_frac * roi.size
+    targets: list[PieceTarget] = []
+    for color, m in masks.items():
+        m = _clean(cv2.bitwise_and(m, roi), 3)
+        n, labels, st, centroids = cv2.connectedComponentsWithStats(m)
+        one_piece_px = cfg.piece_area_m2[color] * px_per_m**2
+        for i in range(1, n):
+            area = float(st[i, cv2.CC_STAT_AREA])
+            if area < max(min_px, 0.35 * one_piece_px):
+                continue
+            cu, cv_y = float(centroids[i][0]), float(centroids[i][1])
+            xy = p2t.to_xy(cu / w_img, cv_y / h_img)
+            pts = cv2.findNonZero((labels == i).astype(np.uint8))
+            yaw = 0.0
+            if pts is not None and len(pts) >= 3:
+                corners = cv2.boxPoints(cv2.minAreaRect(pts))
+                base_corners = np.array([p2t.to_xy(float(u) / w_img, float(v) / h_img) for u, v in corners])
+                e1 = base_corners[1] - base_corners[0]
+                e2 = base_corners[2] - base_corners[1]
+                long_axis = e1 if float(np.linalg.norm(e1)) >= float(np.linalg.norm(e2)) else e2
+                if float(np.linalg.norm(long_axis)) > 1e-6:
+                    yaw = math.atan2(float(long_axis[1]), float(long_axis[0]))
+            est = max(1, int(round(area / one_piece_px)))
+            targets.append(PieceTarget(color=color, xy=xy, yaw=yaw, area_px=area, estimated_count=est))
+    return tuple(targets)
+
+
 # ----------------------------------------------------------------------------- scenes
 @dataclass
 class Scene:
@@ -190,6 +241,7 @@ class Scene:
     counts: Counter  # pieces seen in the source box, by colour
     notes: list = field(default_factory=list)  # what could not be detected (the caller decides what to do)
     reliable: bool = True  # All three boxes must be detected before picking.
+    pieces: tuple[PieceTarget, ...] = ()  # optional base-frame piece poses for vision-IK fallback / scrambling
 
 
 class SceneSource(Protocol):
@@ -257,12 +309,14 @@ class CameraScene:
                 notes.append(f"grey blob {long_px:.0f}x{short_px:.0f}px does not look like the crate (expected long side ~{expect_long:.0f}px): arm in view?")
         else:
             notes.append("source crate not found")
+        pieces: tuple[PieceTarget, ...] = ()
         if reliable:
             out["source"] = self.p2t.to_xy(rect[0][0] / w, rect[0][1] / h)
             counts = count_pieces(img, rect, cfg)
+            pieces = locate_pieces(img, rect, self.p2t, cfg)
         else:
             out["source"] = tuple(self.st.source_xy)
-        return Scene(out["source"], out["kit"], out["reject"], counts, notes, reliable and not notes)
+        return Scene(out["source"], out["kit"], out["reject"], counts, notes, reliable and not notes, pieces=pieces)
 
 
 # ----------------------------------------------------------------------------- CLI: look at a saved frame

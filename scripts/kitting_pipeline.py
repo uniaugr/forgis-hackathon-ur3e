@@ -284,19 +284,21 @@ class Arm:
     def is_tool_down(self, tol_deg: float = 8.0) -> bool:
         return float(-self.tcp_T()[2, 2]) >= math.cos(math.radians(tol_deg))
 
-    def go(self, xyz, what: str = "go") -> None:
+    def go(self, xyz, what: str = "go", yaw: float | None = None) -> None:
         """Safe transit to a tool-down pose: straight up to travel height, a verified joint-space transfer, straight down.
         A short vertical move is just a line."""
         st, goal, p = self.st, np.asarray(xyz, float), self.tcp_xyz()
-        if self.is_tool_down() and float(np.linalg.norm(p[:2] - goal[:2])) < 0.02:
-            self.line_to(goal, what=what)
+        target_yaw = st.yaw if yaw is None else yaw
+        yaw_diff = abs(float(ik.wrap_pi(ik.tool_yaw(self.tcp_T()) - target_yaw)))
+        if self.is_tool_down() and float(np.linalg.norm(p[:2] - goal[:2])) < 0.02 and yaw_diff < 0.1:
+            self.line_to(goal, yaw=target_yaw, what=what)
             return
         transit_z = max(st.travel_z, float(goal[2]))
         if self.is_tool_down() and p[2] < transit_z - 0.01:
-            self.line_to((*p[:2], transit_z), what=f"{what}: rise")
-        self.joint_to_pose((*goal[:2], transit_z), what=f"{what}: transfer")
+            self.line_to((*p[:2], transit_z), yaw=ik.tool_yaw(self.tcp_T()), what=f"{what}: rise")
+        self.joint_to_pose((*goal[:2], transit_z), yaw=target_yaw, what=f"{what}: transfer")
         if goal[2] < transit_z - 0.005:
-            self.line_to(goal, what=f"{what}: descend")
+            self.line_to(goal, yaw=target_yaw, what=f"{what}: descend")
 
     def go_T(self, T: np.ndarray, what: str) -> None:
         """Always by IK: solve the pose (nearest branch to where the arm is), then the same safe transit as `go`:
@@ -400,6 +402,196 @@ class ScriptedPicker:
         g = self.arm.gripper_close()
         self.arm.line_to((*xy, self.lift_z or st.start_z), what="pick: lift")
         return PickResult(bool(g.get("grip_detected")), "scripted pick", 0)
+
+
+class VisionIKPicker:
+    """Classical vision + verified UR3 IK fallback picker.
+
+    Uses piece (x, y, yaw) detections from the latest observed Scene (populated by CameraScene.observe_image),
+    selects an isolated, reachable candidate of the requested colour, aligns the gripper jaws across its narrow
+    axis, descends slowly on a verified straight line, closes, and lifts.
+    """
+
+    def __init__(
+        self,
+        arm: Arm,
+        grasp_z: float | None = None,
+        descent_speed: float = 0.04,
+        lift_speed: float = 0.06,
+        retry_exclude_radius_m: float = 0.025,
+        on_event=None,
+    ) -> None:
+        self.arm = arm
+        self.grasp_z = grasp_z
+        self.descent_speed = descent_speed
+        self.lift_speed = lift_speed
+        self.retry_exclude_radius_m = retry_exclude_radius_m
+        self.on_event = on_event
+        self._scene = None
+        self._failed_xy: list[tuple[str, float, float]] = []
+
+    def set_scene(self, scene) -> None:
+        self._scene = scene
+
+    def _effective_grasp_z(self) -> float:
+        st = self.arm.st
+        z = (st.source_floor_z + 0.018) if self.grasp_z is None else float(self.grasp_z)
+        return max(z, self.arm.lim.min_tool_z + 0.002)
+
+    def _failed_near(self, color: str, xy: tuple[float, float]) -> bool:
+        return any(
+            c == color and math.hypot(xy[0] - fx, xy[1] - fy) <= self.retry_exclude_radius_m
+            for c, fx, fy in self._failed_xy
+        )
+
+    def _select_candidate(self, color: str):
+        pieces = getattr(self._scene, "pieces", ()) if self._scene is not None else ()
+        matching = [p for p in pieces if p.color == color]
+        if not matching:
+            return None
+        arm, st = self.arm, self.arm.st
+        source_xy = self._scene.source_xy if self._scene is not None else st.source_xy
+        q_now = arm.q()
+        cur_yaw = ik.tool_yaw(arm.tcp_T()) if arm.is_tool_down() else st.yaw
+        grasp_z = self._effective_grasp_z()
+        ordered = sorted(
+            matching,
+            key=lambda p: (
+                self._failed_near(color, p.xy),
+                p.estimated_count > 1,
+                math.hypot(p.xy[0] - source_xy[0], p.xy[1] - source_xy[1]),
+            ),
+        )
+        for target in ordered:
+            yaws = sorted(
+                (float(ik.wrap_pi(target.yaw)), float(ik.wrap_pi(target.yaw + math.pi)), st.yaw),
+                key=lambda y: abs(float(ik.wrap_pi(y - cur_yaw))),
+            )
+            transit_z = max(st.hover_z, st.travel_z)
+            for yaw in yaws:
+                try:
+                    q_top = ik.solve(ik.tool_down_T((*target.xy, transit_z), yaw), arm.offset, q_now, arm.jmin, arm.jmax)
+                    arm.check_path([q_top], "vision pick: transit")
+                    down_path = ik.plan_line(q_top, ik.tool_down_T((*target.xy, grasp_z), yaw), arm.offset, arm.jmin, arm.jmax)
+                    arm.check_path(down_path, "vision pick: descend")
+                    return target, yaw, grasp_z
+                except (ik.IKError, SafetyError):
+                    continue
+        return None
+
+    def pick(self, color: str) -> PickResult:
+        arm, st = self.arm, self.arm.st
+        chosen = self._select_candidate(color)
+        if chosen is None:
+            return PickResult(False, f"no reachable {color} piece detected for vision-IK pick", 0)
+        target, yaw, grasp_z = chosen
+        if self.on_event is not None:
+            self.on_event(
+                "vision_pick_target",
+                color=color,
+                xy=[round(target.xy[0], 4), round(target.xy[1], 4)],
+                yaw_deg=round(math.degrees(yaw), 1),
+                grasp_z=round(grasp_z, 4),
+                clump=target.estimated_count,
+            )
+        arm.gripper_open()
+        arm.require_grip(False)
+        arm.go((*target.xy, st.hover_z), what="vision pick: approach", yaw=yaw)
+        arm.line_to((*target.xy, grasp_z), yaw=yaw, what="vision pick: descend", speed=self.descent_speed)
+        g = arm.gripper_close()
+        arm.line_to((*target.xy, st.travel_z), yaw=yaw, what="vision pick: lift", speed=self.lift_speed)
+        held = bool(g.get("grip_detected"))
+        if not held:
+            self._failed_xy.append((color, float(target.xy[0]), float(target.xy[1])))
+        return PickResult(held, "vision-IK pick" if held else "vision-IK missed grasp", 0)
+
+
+class FallbackPicker:
+    """Try a primary picker (e.g. GR00T VLA) and fall back to a secondary picker (e.g. VisionIKPicker).
+
+    Only VLA grasp failures or inference/network outages trigger fallback. Robot hardware, safety, IK,
+    and interruption faults always propagate so safety guarantees are never bypassed.
+    """
+
+    def __init__(
+        self,
+        arm: Arm,
+        primary: PickPolicy | None,
+        fallback: PickPolicy,
+        sticky_after: int = 2,
+        primary_name: str = "groot",
+        fallback_name: str = "vision",
+        on_fallback=None,
+    ) -> None:
+        if sticky_after < 0:
+            raise ValueError("sticky_after must be >= 0")
+        self.arm = arm
+        self.primary = primary
+        self.fallback = fallback
+        self.sticky_after = sticky_after
+        self.primary_name = primary_name
+        self.fallback_name = fallback_name
+        self.on_fallback = on_fallback
+        self.primary_failures = 0
+        self.sticky = primary is None
+        self._scene = None
+
+    def set_scene(self, scene) -> None:
+        self._scene = scene
+        for p in (self.primary, self.fallback):
+            if p is not None and hasattr(p, "set_scene"):
+                p.set_scene(scene)
+
+    @staticmethod
+    def _is_fatal(exc: BaseException) -> bool:
+        if isinstance(exc, (SafetyError, RunInterrupted, KeyboardInterrupt, ik.IKError)):
+            return True
+        return type(exc).__name__ == "CellError" or any(cls.__name__ == "CellError" for cls in type(exc).__mro__)
+
+    def _recover_to_hover(self) -> None:
+        self.arm.guard()
+        self.arm.ready()
+        self.arm.gripper_open()
+        self.arm.require_grip(False)
+        source_xy = self._scene.source_xy if self._scene is not None else self.arm.st.source_xy
+        self.arm.go((*source_xy, self.arm.st.hover_z), "recover to hover for fallback")
+
+    def pick(self, color: str) -> PickResult:
+        if self.sticky or self.primary is None:
+            fb = self.fallback.pick(color)
+            tag = f"fallback({self.fallback_name}, sticky)"
+            return PickResult(fb.ok, f"{tag}: {fb.reason}" if fb.reason else tag, fb.steps)
+
+        primary_steps = 0
+        fail_reason = ""
+        try:
+            res = self.primary.pick(color)
+            primary_steps = res.steps
+            if res.ok:
+                self.primary_failures = 0
+                return res
+            fail_reason = res.reason or f"{self.primary_name} failed"
+        except BaseException as exc:
+            if self._is_fatal(exc):
+                raise
+            fail_reason = f"{type(exc).__name__}: {exc}"
+
+        self.primary_failures += 1
+        if self.sticky_after > 0 and self.primary_failures >= self.sticky_after:
+            self.sticky = True
+        if self.on_fallback is not None:
+            self.on_fallback(
+                primary=self.primary_name,
+                fallback=self.fallback_name,
+                color=color,
+                reason=fail_reason,
+                primary_failures=self.primary_failures,
+                sticky=self.sticky,
+            )
+        self._recover_to_hover()
+        fb = self.fallback.pick(color)
+        why = f"fallback({self.fallback_name}) after {fail_reason}"
+        return PickResult(fb.ok, f"{why}: {fb.reason}" if fb.reason else why, primary_steps + fb.steps)
 
 
 class GrootPicker:
@@ -859,6 +1051,8 @@ class KittingRun:
             self.picks += 1
             self._guard()
             self.arm.require_grip(False)
+            if hasattr(self.picker, "set_scene"):
+                self.picker.set_scene(scene)
             res = self.picker.pick(color)
             self.log.event("pick", target=color, ok=res.ok, reason=res.reason, steps=res.steps)
             self._guard()
@@ -1065,7 +1259,14 @@ def main(argv=None) -> int:
     ap.add_argument("--execute", action="store_true", help="really move the arm (default: dry run on the live cell, nothing sent)")
     ap.add_argument("--check-only", action="store_true",
                     help="read-only check of live cell, cameras, GR00T server, preflight and configs; moves nothing")
-    ap.add_argument("--picker", choices=("groot", "scripted"), default="groot")
+    ap.add_argument("--picker", choices=("auto", "groot", "vision", "scripted"), default="auto",
+                    help="pick policy: auto (GR00T VLA with Vision-IK fallback), groot (VLA only), vision (Vision-IK only), or scripted (sim/dry run)")
+    ap.add_argument("--fallback", choices=("none", "vision"), default=None,
+                    help="fallback picker if GR00T fails (default: vision for --picker auto, none for --picker groot)")
+    ap.add_argument("--vla-fallback-after", type=int, default=2,
+                    help="switch permanently to fallback after this many consecutive VLA failures (0 = never sticky)")
+    ap.add_argument("--vision-grasp-z", type=float, default=None,
+                    help="grasp height in base frame (m) for Vision-IK fallback (default: source_floor_z + 0.018)")
     ap.add_argument("--inspector", choices=("atlas", "http", "none"), default="atlas")
     ap.add_argument("--atlas-root", type=Path, default=REPO / "captures" / "defect-baselines")
     ap.add_argument("--groot-server", default=os.environ.get("GROOT_SERVER", "127.0.0.1:5558"),
@@ -1081,10 +1282,14 @@ def main(argv=None) -> int:
     ap.add_argument("--time-limit", type=float, default=600.0)
     ap.add_argument("--run-dir", default=None, help="default runs/<timestamp>")
     args = ap.parse_args(argv)
+    if args.fallback is None:
+        args.fallback = "vision" if args.picker == "auto" else "none"
+    if args.vla_fallback_after < 0:
+        ap.error("--vla-fallback-after must be >= 0")
     if args.execute and args.check_only:
         ap.error("--execute and --check-only cannot be combined")
-    if args.execute and (args.sim or args.picker != "groot" or args.inspector == "none"):
-        ap.error("--execute requires the live GR00T picker and an atlas or HTTP inspector")
+    if args.execute and (args.sim or args.picker == "scripted" or args.inspector == "none"):
+        ap.error("--execute requires --picker auto|groot|vision and an atlas or HTTP inspector")
     if not math.isfinite(args.time_limit) or args.time_limit <= 0:
         ap.error("--time-limit must be finite and positive")
 
@@ -1147,7 +1352,8 @@ def main(argv=None) -> int:
     arm = Arm(cell, stations, limits, prim)
     policy = None
     try:
-        if args.picker == "groot":
+        wants_groot = args.picker in ("auto", "groot")
+        if wants_groot:
             from groot_policy_client import PolicyClient  # noqa: PLC0415
 
             host, port = args.groot_server.rsplit(":", 1)
@@ -1159,26 +1365,56 @@ def main(argv=None) -> int:
             )
             if not policy.ping():
                 detail = f" ({policy.last_error})" if policy.last_error else ""
-                sys.exit(
-                    f"GR00T server at {args.groot_server} did not answer{detail}: "
-                    f"check SSH tunnel (ssh -F ~/.brev/ssh_config -N -L {port}:127.0.0.1:{port} groot-inference) "
-                    f"and GROOT_API_TOKEN"
-                )
+                if args.fallback == "vision" and not args.check_only:
+                    print(
+                        f"WARNING: GR00T server at {args.groot_server} did not answer{detail}; "
+                        "starting directly in Vision-IK fallback mode."
+                    )
+                    policy.close()
+                    policy = None
+                else:
+                    sys.exit(
+                        f"GR00T server at {args.groot_server} did not answer{detail}: "
+                        f"check SSH tunnel (ssh -F ~/.brev/ssh_config -N -L {port}:127.0.0.1:{port} groot-inference) "
+                        f"and GROOT_API_TOKEN"
+                    )
         if args.check_only:
             return run_check_only(cell, arm, stations, box, policy, need, args)
 
         stop = threading.Event()
         log = EventLog(run_dir)
         try:
-            if args.picker == "groot":
-                picker: PickPolicy = GrootPicker(
-                    arm,
-                    policy,
-                    execution_horizon=args.execution_horizon,
-                    max_steps=args.max_pick_steps,
-                    close_threshold=args.close_threshold,
-                    on_step=lambda **d: log.event("vla_step", **d),
+            vision_picker = VisionIKPicker(
+                arm,
+                grasp_z=args.vision_grasp_z,
+                on_event=lambda kind, **d: log.event(kind, **d),
+            )
+            if args.picker == "vision":
+                picker: PickPolicy = vision_picker
+            elif wants_groot:
+                groot_picker = (
+                    GrootPicker(
+                        arm,
+                        policy,
+                        execution_horizon=args.execution_horizon,
+                        max_steps=args.max_pick_steps,
+                        close_threshold=args.close_threshold,
+                        on_step=lambda **d: log.event("vla_step", **d),
+                    )
+                    if policy is not None
+                    else None
                 )
+                if args.fallback == "vision":
+                    picker = FallbackPicker(
+                        arm,
+                        groot_picker,
+                        vision_picker,
+                        sticky_after=args.vla_fallback_after,
+                        on_fallback=lambda **d: log.event("picker_fallback", **d),
+                    )
+                else:
+                    assert groot_picker is not None
+                    picker = groot_picker
             else:
                 picker = ScriptedPicker(arm)
             if args.inspector == "atlas":

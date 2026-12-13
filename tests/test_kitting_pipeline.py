@@ -855,3 +855,99 @@ def test_load_dotenv_preserves_exported_env(tmp_path, monkeypatch):
     kp.load_dotenv(env_file)
     assert kp.os.environ["FOO_TEST_VAR"] == "from_file"
     assert kp.os.environ["BAR_TEST_VAR"] == "already_set"
+
+
+def test_locate_pieces_populates_scene_targets():
+    pytest.importorskip("cv2")
+    img = _synthetic_overhead()
+    img[600:700, 550:650] = (200, 60, 10)  # reject bin
+    k = 1 / 1.085
+    to_xy = lambda u, v: (0.36 - (v - 0.4635) * k, -0.245 + (u - 0.5208) * k)  # noqa: E731
+    corners = [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)]
+    p2t = sp.PixelToTable.from_pairs(corners, [to_xy(*c) for c in corners])
+    st = kp.Stations(kit_xy=to_xy(170 / 960, 380 / 960), reject_xy=to_xy(600 / 960, 650 / 960))
+    cfg = sp.VisionConfig()
+    px_per_m = 400 / 0.384
+    cfg.piece_area_m2 = {"blue": 38 * 30 / px_per_m**2, "black": 0.0012, "beige": 38 * 30 / px_per_m**2}
+    scene = sp.CameraScene(None, st, p2t, cfg=cfg).observe_image(img)
+    assert scene.reliable
+    blues = [p for p in scene.pieces if p.color == "blue"]
+    beiges = [p for p in scene.pieces if p.color == "beige"]
+    assert len(blues) == 3 and len(beiges) == 1
+    expected_beige = to_xy(419 / 960, 515 / 960)
+    assert np.allclose(beiges[0].xy, expected_beige, atol=0.01)
+
+
+def test_vision_ik_picker_selects_reachable_isolated_piece_and_skips_failed_spot():
+    st, cell, arm = make(grasp_results=[False, True])
+    p_far = sp.PieceTarget("blue", (1.2, 0.0), 0.0, 1000.0, estimated_count=1)  # unreachable
+    p_lift_oob = sp.PieceTarget("blue", (st.source_xy[0] + 0.01, st.source_xy[1] - 0.01), 0.3, 1000.0, estimated_count=1)  # reachable at hover but not at travel_z=0.19
+    p_clump = sp.PieceTarget("blue", (st.source_xy[0], st.source_xy[1]), 0.0, 2200.0, estimated_count=2)
+    p_good_a = sp.PieceTarget("blue", (st.source_xy[0] - 0.02, st.source_xy[1] + 0.02), 0.2, 1000.0, estimated_count=1)
+    p_good_b = sp.PieceTarget("blue", (st.source_xy[0] - 0.03, st.source_xy[1] - 0.01), -0.4, 1000.0, estimated_count=1)
+    scene = sp.Scene(st.source_xy, st.kit_xy, st.reject_xy, C(blue=5), [], True, (p_far, p_lift_oob, p_clump, p_good_a, p_good_b))
+
+    events = []
+    picker = kp.VisionIKPicker(arm, on_event=lambda k, **d: events.append((k, d)))
+    picker.set_scene(scene)
+    arm.go((*st.source_xy, st.hover_z), "hover")
+
+    r1 = picker.pick("blue")
+    assert not r1.ok and len(events) == 1
+    first_xy = tuple(events[0][1]["xy"])
+    r2 = picker.pick("blue")
+    assert r2.ok and len(events) == 2
+    second_xy = tuple(events[1][1]["xy"])
+    assert first_xy != second_xy  # retried a different blue piece instead of the failed one
+    assert cell.holding
+
+
+def test_fallback_picker_handles_vla_failure_and_outage_then_becomes_sticky():
+    st, cell, arm = make()
+    vla_calls = []
+
+    class FlakyVLA:
+        def pick(self, color):
+            vla_calls.append(color)
+            if len(vla_calls) == 1:
+                return kp.PickResult(False, "pick timeout", 312)
+            raise RuntimeError("ZMQ server timeout")
+
+    pieces = (
+        sp.PieceTarget("blue", (st.source_xy[0] - 0.01, st.source_xy[1] + 0.01), 0.0, 1000.0, 1),
+        sp.PieceTarget("black", (st.source_xy[0] - 0.015, st.source_xy[1] + 0.005), 0.3, 1000.0, 1),
+        sp.PieceTarget("beige", (st.source_xy[0], st.source_xy[1]), -0.2, 1000.0, 1),
+    )
+    scenes = StubScenes(st, pieces=pieces)
+    fallbacks = []
+    fb_picker = kp.FallbackPicker(
+        arm,
+        FlakyVLA(),
+        kp.VisionIKPicker(arm),
+        sticky_after=2,
+        on_fallback=lambda **d: fallbacks.append(d),
+    )
+    res = kp.KittingRun(arm, fb_picker, kp.NullInspector(), {"blue": 1, "black": 1, "beige": 1}, scenes=scenes).run()
+    assert res.success, res.reason
+    assert res.kit == {"blue": 1, "black": 1, "beige": 1}
+    assert len(vla_calls) == 2  # third pick went straight to sticky vision fallback without calling VLA
+    assert len(fallbacks) == 2 and not fallbacks[0]["sticky"] and fallbacks[1]["sticky"]
+
+
+@pytest.mark.parametrize("exc", [kp.SafetyError("workspace box"), CellError("protective stop")])
+def test_fallback_picker_never_swallows_safety_or_cell_faults(exc):
+    st, cell, arm = make()
+    fb_called = []
+
+    class FaultVLA:
+        def pick(self, color):
+            raise exc
+
+    class SpyFallback:
+        def pick(self, color):
+            fb_called.append(color)
+            return kp.PickResult(True, "should not run", 0)
+
+    picker = kp.FallbackPicker(arm, FaultVLA(), SpyFallback())
+    res = kp.KittingRun(arm, picker, kp.NullInspector(), {"blue": 1}).run()
+    assert not res.success and not fb_called
