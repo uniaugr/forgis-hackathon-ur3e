@@ -1336,6 +1336,26 @@ class VisionScrambler:
         self.speed = float(speed)
         self.soft_contact_n = float(soft_contact_n)
 
+    @staticmethod
+    def _housing_clear(xy, yaw: float, centres) -> bool:
+        """Check whether the closed gripper housing/rim (±60 mm along closing axis tool +Y, ±25 mm along slim axis tool +X)
+        stays inside the grey crate inner walls for every reference crate centre."""
+        ux, uy = math.sin(yaw), -math.cos(yaw)
+        vx, vy = math.cos(yaw), math.sin(yaw)
+        half_rail, half_slim = 0.060, 0.025
+        corners = (
+            (xy[0] + s1 * half_rail * ux + s2 * half_slim * vx,
+             xy[1] + s1 * half_rail * uy + s2 * half_slim * vy)
+            for s1 in (1.0, -1.0)
+            for s2 in (1.0, -1.0)
+        )
+        corners = tuple(corners)
+        return all(
+            abs(fx - cx) <= 0.105 and abs(fy - cy) <= 0.155
+            for cx, cy in centres
+            for fx, fy in corners
+        )
+
     def _plan(self, scene, color: str):
         if not scene.reliable:
             return None
@@ -1345,13 +1365,11 @@ class VisionScrambler:
             return None
         arm, st = self.arm, self.arm.st
         centre = np.asarray(scene.source_xy, dtype=float)
+        centres = (tuple(centre), tuple(st.source_xy))
         contact_z = max(self.contact_z, arm.lim.min_tool_z + 0.001)
         approach_z = max(self.approach_z, contact_z + 0.03)
         hover = (*centre, st.hover_z)
-        try:
-            seed = ik.solve(ik.tool_down_T(hover, st.yaw), arm.offset, arm.q(), arm.jmin, arm.jmax)
-        except ik.IKError:
-            return None
+        cur_yaw = ik.tool_yaw(arm.tcp_T()) if arm.is_tool_down() else st.yaw
         # Prefer dragging pieces farther from the crate centre inward.
         ordered = sorted(matching, key=lambda p: float(np.linalg.norm(np.asarray(p.xy) - centre)), reverse=True)
         for p in ordered:
@@ -1361,39 +1379,50 @@ class VisionScrambler:
             if dist < 0.02:
                 continue
             unit_in = delta / dist
-            # Prefer starting slightly inward or on top of the piece (so wall-hugging pieces are hooked away from walls).
-            for off_m in (0.012, 0.0, 0.022, -0.008):
-                start_xy = p_xy + unit_in * off_m
-                # Keep start point conservatively inside both detected and nominal crate inner bounds (>=3 cm wall buffer).
-                if (
-                    abs(start_xy[0] - centre[0]) > 0.085
-                    or abs(start_xy[1] - centre[1]) > 0.125
-                    or abs(start_xy[0] - st.source_xy[0]) > 0.085
-                    or abs(start_xy[1] - st.source_xy[1]) > 0.125
-                ):
-                    continue
-                rem = float(np.linalg.norm(centre - start_xy))
-                if rem < 0.02:
-                    continue
-                end_xy = start_xy + unit_in * min(rem, self.stroke_m)
-                path = [
-                    (*centre, approach_z),
-                    (*start_xy, approach_z),
-                    (*start_xy, contact_z),
-                    (*end_xy, contact_z),
-                    (*end_xy, approach_z),
-                    (*centre, approach_z),
-                    hover,
-                ]
-                q = seed
+            # Align gripper closing direction (tool +Y = (sin(yaw), -cos(yaw))) parallel to the nearest crate wall:
+            # - near +-Y wall (wall runs along X): yaw = +-pi/2 so closing rail runs along X, slim face faces +-Y wall
+            # - near +-X wall (wall runs along Y): yaw = 0 / pi so closing rail runs along Y, slim face faces +-X wall
+            dx_rel = abs(p_xy[0] - centre[0]) / 0.115
+            dy_rel = abs(p_xy[1] - centre[1]) / 0.165
+            y_wall_yaws = sorted((math.pi / 2, -math.pi / 2), key=lambda y: abs(float(ik.wrap_pi(y - cur_yaw))))
+            x_wall_yaws = sorted((0.0, math.pi), key=lambda y: abs(float(ik.wrap_pi(y - cur_yaw))))
+            y_opts = [(y, "y") for y in y_wall_yaws]
+            x_opts = [(y, "x") for y in x_wall_yaws]
+            wall_yaws = (y_opts + x_opts) if dy_rel >= dx_rel else (x_opts + y_opts)
+            for yaw, wall in wall_yaws:
                 try:
-                    for xyz in path:
-                        seg = ik.plan_line(q, ik.tool_down_T(xyz, st.yaw), arm.offset, arm.jmin, arm.jmax)
-                        arm.check_path(seg, "scramble")
-                        q = seg[-1]
-                    return p, start_xy, end_xy, path
-                except (ik.IKError, SafetyError):
+                    seed = ik.solve(ik.tool_down_T(hover, yaw), arm.offset, arm.q(), arm.jmin, arm.jmax)
+                except ik.IKError:
                     continue
+                # Prefer starting on top of or slightly inward from the piece so the housing never clips any crate wall.
+                for off_m in (0.0, 0.012, 0.024, 0.036, -0.008):
+                    start_xy = p_xy + unit_in * off_m
+                    if not self._housing_clear(start_xy, yaw, centres):
+                        continue
+                    rem = float(np.linalg.norm(centre - start_xy))
+                    if rem < 0.02:
+                        continue
+                    end_xy = start_xy + unit_in * min(rem, self.stroke_m)
+                    if not self._housing_clear(end_xy, yaw, centres):
+                        continue
+                    path = [
+                        (*centre, approach_z),
+                        (*start_xy, approach_z),
+                        (*start_xy, contact_z),
+                        (*end_xy, contact_z),
+                        (*end_xy, approach_z),
+                        (*centre, approach_z),
+                        hover,
+                    ]
+                    q = seed
+                    try:
+                        for xyz in path:
+                            seg = ik.plan_line(q, ik.tool_down_T(xyz, yaw), arm.offset, arm.jmin, arm.jmax)
+                            arm.check_path(seg, "scramble")
+                            q = seg[-1]
+                        return p, start_xy, end_xy, path, yaw, wall
+                    except (ik.IKError, SafetyError):
+                        continue
         return None
 
     def scramble(self, scene, color: str) -> bool:
@@ -1401,9 +1430,9 @@ class VisionScrambler:
         if plan is None:
             self.log.event("scramble_skipped", color=color, reason="no reachable drag path for visible piece")
             return False
-        _, start_xy, end_xy, path = plan
+        _, start_xy, end_xy, path, yaw, wall = plan
         self.arm.require_grip(False)
-        self.arm.go(path[-1], "scramble hover")
+        self.arm.go(path[-1], "scramble hover", yaw=yaw)
         closed = self.arm.gripper_close()
         self.arm.require_grip(False)
         w = closed.get("width")
@@ -1416,17 +1445,19 @@ class VisionScrambler:
             start=np.round(start_xy, 3).tolist(),
             end=np.round(end_xy, 3).tolist(),
             contact_z=round(float(path[2][2]), 4),
+            yaw_deg=round(math.degrees(yaw), 1),
+            wall=wall,
         )
         try:
-            self.arm.line_to(path[0], what="scramble enter")
-            self.arm.line_to(path[1], what="scramble extend")
+            self.arm.line_to(path[0], yaw=yaw, what="scramble enter")
+            self.arm.line_to(path[1], yaw=yaw, what="scramble extend")
             # Wrench-guarded stepped descent to contact_z so touching a piece stops gently instead of protective_stop.
             contact_z = float(path[2][2])
             fz0 = VisionIKPicker._wrench_fz(self.arm.cell)
             drag_z = contact_z
             if fz0 is not None and float(path[1][2]) > contact_z + 0.018:
                 pre_z = max(contact_z + 0.016, 0.022)
-                self.arm.line_to((*start_xy, pre_z), what="scramble pre-contact", speed=self.speed)
+                self.arm.line_to((*start_xy, pre_z), yaw=yaw, what="scramble pre-contact", speed=self.speed)
                 fz0 = VisionIKPicker._wrench_fz(self.arm.cell)
                 step_zs = [z for z in (0.014, 0.011, 0.008) if contact_z + 0.0005 < z < pre_z] + [contact_z]
                 step_speed = min(self.speed, 0.025)
@@ -1436,7 +1467,7 @@ class VisionScrambler:
             aborted_contact = False
             for z_step in step_zs:
                 try:
-                    self.arm.line_to((*start_xy, z_step), what="scramble contact", speed=step_speed)
+                    self.arm.line_to((*start_xy, z_step), yaw=yaw, what="scramble contact", speed=step_speed)
                 except Exception as exc:
                     if "stopped" in str(exc) and "from the target" in str(exc):
                         st_now = self.arm.cell.state()
@@ -1453,7 +1484,7 @@ class VisionScrambler:
             if not aborted_contact:
                 drag_goal = (*end_xy, drag_z)
                 try:
-                    self.arm.line_to(drag_goal, what="scramble drag", speed=self.speed)
+                    self.arm.line_to(drag_goal, yaw=yaw, what="scramble drag", speed=self.speed)
                 except Exception as exc:
                     if "stopped" in str(exc) and "from the target" in str(exc):
                         st_now = self.arm.cell.state()
@@ -1463,11 +1494,11 @@ class VisionScrambler:
                             raise
                     else:
                         raise
-                self.arm.line_to(path[4], what="scramble lift")
+                self.arm.line_to(path[4], yaw=yaw, what="scramble lift")
             else:
-                self.arm.line_to(path[1], what="scramble backoff")
-            self.arm.line_to(path[5], what="scramble centre")
-            self.arm.line_to(path[6], what="scramble hover")
+                self.arm.line_to(path[1], yaw=yaw, what="scramble backoff")
+            self.arm.line_to(path[5], yaw=yaw, what="scramble centre")
+            self.arm.line_to(path[6], yaw=yaw, what="scramble hover")
         finally:
             try:
                 if self.arm.cell.state().get("mode") == "ready":

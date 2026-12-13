@@ -1380,5 +1380,28 @@ def test_vision_picker_rejects_wall_hugging_piece_to_prevent_finger_wall_hits():
     assert not any(cmd == "move_l" and pose[2] < st.hover_z - 0.01 for cmd, pose in cell.log)
 
 
+def test_vision_scrambler_aligns_closing_axis_parallel_to_nearest_wall():
+    st, cell, arm = make()
+    sx, sy = st.source_xy
+    scrambler = kp.VisionScrambler(arm, kp.EventLog(None))
+
+    # Piece near -Y wall (wall runs along X) -> closing axis tool +Y=(sin, -cos) must run along X (yaw=+-pi/2).
+    p_ywall = sp.PieceTarget("blue", (sx, sy - 0.115), 0.0, 1000.0, 1)
+    plan_y = scrambler._plan(sp.Scene(st.source_xy, st.kit_xy, st.reject_xy, C(blue=1), [], True, (p_ywall,)), "blue")
+    assert plan_y is not None
+    yaw_y, wall_y = plan_y[4], plan_y[5]
+    assert wall_y == "y"
+    assert abs(float(np.cos(yaw_y))) < 1e-6  # tool +Y = (+-1, 0), parallel to X wall
+
+    # Piece near -X wall (wall runs along Y) -> closing axis tool +Y=(sin, -cos) must run along Y (yaw=0 or pi).
+    p_xwall = sp.PieceTarget("blue", (sx - 0.075, sy), 0.0, 1000.0, 1)
+    plan_x = scrambler._plan(sp.Scene(st.source_xy, st.kit_xy, st.reject_xy, C(blue=1), [], True, (p_xwall,)), "blue")
+    assert plan_x is not None
+    yaw_x, wall_x = plan_x[4], plan_x[5]
+    assert wall_x == "x"
+    assert abs(float(np.sin(yaw_x))) < 1e-6  # tool +Y = (0, +-1), parallel to Y wall
+
+
+
 
 
