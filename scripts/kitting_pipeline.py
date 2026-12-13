@@ -1323,9 +1323,9 @@ class VisionScrambler:
         self,
         arm: Arm,
         log: EventLog,
-        contact_z: float = 0.006,
+        contact_z: float = 0.008,
         approach_z: float = 0.080,
-        stroke_m: float = 0.08,
+        stroke_m: float = 0.07,
         speed: float = 0.04,
         soft_contact_n: float = 18.0,
     ) -> None:
@@ -1361,8 +1361,8 @@ class VisionScrambler:
             if dist < 0.02:
                 continue
             unit_in = delta / dist
-            # Prefer starting on top of or slightly inward from the piece (never pushing outward into crate walls).
-            for off_m in (0.0, 0.012, -0.010):
+            # Prefer starting slightly inward or on top of the piece (so wall-hugging pieces are hooked away from walls).
+            for off_m in (0.012, 0.0, 0.022, -0.008):
                 start_xy = p_xy + unit_in * off_m
                 # Keep start point conservatively inside both detected and nominal crate inner bounds (>=3 cm wall buffer).
                 if (
@@ -2392,6 +2392,7 @@ def main(argv=None) -> int:
             cfg = RunConfig(
                 time_limit_s=args.time_limit,
                 max_resets=4,
+                max_box_shift_m=0.12 if args.detect_bins else 0.06,
                 require_inspect_pose=args.execute,
                 detect_bins_at_start=args.detect_bins and not args.sim,
                 observe_at_hover=(args.observe_camera == "cam1") and not args.sim,
