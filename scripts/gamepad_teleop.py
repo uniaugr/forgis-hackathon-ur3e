@@ -24,6 +24,7 @@ Reads CELL_TOKEN or the workspace key.txt; CELL_HOST defaults to 192.168.252.40.
 import argparse
 from contextlib import AbstractContextManager, nullcontext
 import os
+from pathlib import Path
 import sys
 import threading
 import time
@@ -34,9 +35,12 @@ from pygame._sdl2 import controller as sdlc
 
 from cell_api import Cell, CellError, NoAnswer, Unreachable
 
-from cell_config import DEFAULT_HOST, read_cell_token
-from episode_recorder import EpisodeRecorder, episode_task
-import ur_kinematics as kin   # scripts/ur_kinematics.py (UR3 CB3 forward kinematics + damped least squares)
+if not __package__:  # Support direct invocation from any working directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from utils.cell_config import DEFAULT_HOST, read_cell_token
+from utils.episode_recorder import EpisodeRecorder, episode_task
+from utils import ur_kinematics as kin   # utils/ur_kinematics.py (UR3 CB3 forward kinematics + damped least squares)
 
 DT = 0.04            # loop period (s): one servo() call per tick (~30 ms on the event Wi-Fi), as fast as it goes
 HORIZON = 0.2        # s: each batch extends the current velocity this far ahead, so a late packet doesn't stutter

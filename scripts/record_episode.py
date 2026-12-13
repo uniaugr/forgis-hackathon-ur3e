@@ -3,13 +3,17 @@
 import argparse
 import json
 import os
+from pathlib import Path
 import sys
 
 from cell_api import Cell, CellError, NoAnswer, Unreachable
 
-from cell_config import DEFAULT_HOST, read_cell_token
-from episode_recorder import EpisodeRecorder, episode_task
-from motion_primitives import MotionPrimitives, at_grasp_home
+if not __package__:  # Support direct invocation from any working directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from utils.cell_config import DEFAULT_HOST, read_cell_token
+from utils.episode_recorder import EpisodeRecorder, episode_task
+from utils.motion_primitives import MotionPrimitives, at_grasp_home
 
 
 def move_to_grasp_home(cell: Cell) -> None:
@@ -117,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     recorder = EpisodeRecorder(cell)
     try:
         if args.command == "gamepad":
-            from gamepad_teleop import open_pad, teleop
+            from scripts.gamepad_teleop import open_pad, teleop
 
             teleop(open_pad(), args.host, token, recording=recorder.recording(args.task))
         elif args.command == "jog":

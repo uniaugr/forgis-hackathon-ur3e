@@ -7,7 +7,10 @@ import sys
 
 from cell_api import Cell, CellError
 
-from motion_primitives import HOME_JOINTS, MotionPrimitives
+if not __package__:  # Support direct invocation from any working directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from utils.motion_primitives import HOME_JOINTS, MotionPrimitives
 
 
 TEST_SPEED = 0.5  # rad/s

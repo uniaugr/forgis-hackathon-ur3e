@@ -9,13 +9,16 @@ import sys
 
 from cell_api import Cell, CellError
 
-from cell_config import read_cell_token
-from episode_recorder import EpisodeRecorder
-from record_episode import move_to_grasp_home, select_grasp_name, select_grasp_outcome
+if not __package__:  # Support direct invocation from any working directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from utils.cell_config import read_cell_token
+from utils.episode_recorder import EpisodeRecorder
+from scripts.record_episode import move_to_grasp_home, select_grasp_name, select_grasp_outcome
 
 
 def record_grasp(cell, leader, cfg, config_path, task):
-    from teleop_leader import teleop
+    from utils.teleop_leader import teleop
 
     recorder = EpisodeRecorder(cell)
     if cell.jog_status().get("on") is not False:
@@ -43,7 +46,7 @@ def main(argv=None) -> int:
     if not sys.stdin.isatty():
         parser.error("Run in an interactive terminal for the clutch and finish keys.")
     try:
-        from teleop_leader import CALIBRATION_DIR, Leader, LeaderError, teleop
+        from utils.teleop_leader import CALIBRATION_DIR, Leader, LeaderError, teleop
     except ModuleNotFoundError as exc:
         if exc.name != "scservo_sdk":
             raise

@@ -2,12 +2,16 @@
 
 import argparse
 import os
+from pathlib import Path
 import sys
 
 from cell_api import Cell, CellError
 
-from cell_config import DEFAULT_HOST, read_cell_token
-from episode_recorder import EpisodeRecorder, episode_task
+if not __package__:  # Support direct invocation from any working directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from utils.cell_config import DEFAULT_HOST, read_cell_token
+from utils.episode_recorder import EpisodeRecorder, episode_task
 
 
 def main(argv: list[str] | None = None) -> int:
