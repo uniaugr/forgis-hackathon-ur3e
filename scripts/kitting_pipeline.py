@@ -429,7 +429,7 @@ class VisionIKPicker:
         lift_speed: float = 0.06,
         retry_exclude_radius_m: float = 0.025,
         reject_blocked: bool = False,
-        soft_contact_n: float = 18.0,
+        soft_contact_n: float = 28.0,
         on_event=None,
     ) -> None:
         self.arm = arm
@@ -465,21 +465,21 @@ class VisionIKPicker:
 
     @staticmethod
     def _fingers_clear(target, yaw: float, all_pieces, source_xy, nominal_xy=None) -> tuple[bool, bool, float]:
-        """Check whether the open gripper finger tips (±54 mm along tool +Y, ±12 mm along tool +X)
+        """Check whether the open gripper finger tips (±50 mm along tool +Y, ±11 mm along tool +X)
         stay inside the grey crate walls and clear of neighboring pieces (any colour)."""
         ux, uy = math.sin(yaw), -math.cos(yaw)
         vx, vy = math.cos(yaw), math.sin(yaw)
-        outer_span, side_pad = 0.054, 0.012
+        outer_span, side_pad = 0.050, 0.011
         corners = tuple(
             (target.xy[0] + s1 * outer_span * ux + s2 * side_pad * vx,
              target.xy[1] + s1 * outer_span * uy + s2 * side_pad * vy)
             for s1 in (1.0, -1.0)
             for s2 in (1.0, -1.0)
         )
-        # Crate inner floor half-extents are ~0.115 m (X) x 0.165 m (Y); keep ~7-10 mm buffer inside walls.
+        # Crate inner floor half-extents are ~0.115 m (X) x 0.165 m (Y); keep ~5-7 mm buffer inside walls.
         cx, cy = source_xy
         wall_margin = min(
-            min(0.108 - abs(fx - cx), 0.155 - abs(fy - cy))
+            min(0.110 - abs(fx - cx), 0.158 - abs(fy - cy))
             for fx, fy in corners
         )
         wall_clear = wall_margin >= 0.0
@@ -492,7 +492,7 @@ class VisionIKPicker:
         for other in all_pieces:
             if other is target:
                 continue
-            if any(math.hypot(other.xy[0] - fx, other.xy[1] - fy) < 0.038 for fx, fy in pads):
+            if any(math.hypot(other.xy[0] - fx, other.xy[1] - fy) < 0.032 for fx, fy in pads):
                 neighbor_clear = False
                 break
         return neighbor_clear, wall_clear, wall_margin
@@ -621,8 +621,8 @@ class VisionIKPicker:
         if fz0 is not None and pre_z < approach_z - 0.002:
             arm.line_to((*target.xy, pre_z), yaw=yaw, what="vision pick: pre-descend", speed=self.descent_speed)
             fz0 = self._wrench_fz(arm.cell)
-            step_zs = [z for z in (0.014, 0.011, 0.008, 0.005) if grasp_z + 0.0005 < z < pre_z] + [grasp_z]
-            step_speed = min(self.descent_speed, 0.025)
+            step_zs = [z for z in (0.010, 0.005) if grasp_z + 0.0005 < z < pre_z] + [grasp_z]
+            step_speed = min(self.descent_speed, 0.04)
         else:
             step_zs = [grasp_z]
             step_speed = self.descent_speed
@@ -665,14 +665,15 @@ class VisionIKPicker:
             arm.line_to((*source_xy, st.hover_z), yaw=yaw, what="vision pick: exit crate", speed=self.lift_speed)
         g_after = arm.cell.gripper_state()
         w_after = g_after.get("width")
-        held = bool(g_after.get("grip_detected")) and (
+        held = arm._gripper_holding(g_after) and (
             w_after is None or not math.isfinite(w_after) or float(w_after) >= 0.004
         )
+        w_str = f" width={float(w_after) * 1000:.1f}mm" if (w_after is not None and math.isfinite(w_after)) else ""
         if not held:
             self._failed_xy.append((color, float(target.xy[0]), float(target.xy[1])))
-            why = "vision-IK slipped during lift" if g.get("grip_detected") else "vision-IK missed grasp"
+            why = f"vision-IK slipped during lift{w_str}" if g.get("grip_detected") else f"vision-IK missed grasp{w_str}"
             return PickResult(False, why, 0)
-        return PickResult(True, "vision-IK pick", 0)
+        return PickResult(True, f"vision-IK pick{w_str}", 0)
 
 
 class FallbackPicker:
@@ -1265,6 +1266,7 @@ class RunConfig:
     reset_on_error: bool = False  # True: on non-interrupt fault, drop held piece over crate and park home
     recover_protective_stop: bool = False  # True: call cell.recover() before safe reset when mode == 'protective_stop'
     recover_retry_delay_s: float = 2.0  # UR enforces a 5 s unlock cooldown after protective_stop
+    scramble_after_misses: int = 1  # consecutive misses before scrambling (unblocked picks retry faster when >= 2)
 
 
 @dataclass
@@ -1818,7 +1820,7 @@ class KittingRun:
 
     def _loop(self) -> RunResult:
         cfg, misses, unreliable, resets = self.cfg, 0, 0, 0
-        missed_color = None
+        missed_color, scramble_now = None, False
         while sum(self.remaining.values()) > 0:
             self._guard()
             if self.picks >= cfg.max_picks:
@@ -1833,18 +1835,21 @@ class KittingRun:
                 continue
             unreliable = 0
 
-            # Always refresh perception after the first miss before attempting contact.
+            # Refresh perception before scrambling; scramble right away when no clear piece was reachable, or after N misses.
             if missed_color is not None and self.scrambler is not None and resets < cfg.max_resets:
-                self._set(Phase.SCRAMBLE, target=missed_color)
-                self.arm.require_grip(False)
-                self._guard()
-                if self.scrambler.scramble(scene, missed_color):
-                    resets += 1
-                    misses = 0
-                    self.failures.pop(missed_color, None)
-                    missed_color = None
-                    continue  # the drag invalidated this observation
+                if scramble_now or misses >= cfg.scramble_after_misses:
+                    self._set(Phase.SCRAMBLE, target=missed_color)
+                    self.arm.require_grip(False)
+                    self._guard()
+                    if self.scrambler.scramble(scene, missed_color):
+                        resets += 1
+                        misses = 0
+                        self.failures.pop(missed_color, None)
+                        missed_color = None
+                        scramble_now = False
+                        continue  # the drag invalidated this observation
             missed_color = None
+            scramble_now = False
             self._set(Phase.CHOOSE)
             choice = choose_color(self.remaining, scene.counts, self.failures, cfg.max_color_failures)
             if choice is None or misses >= cfg.max_consecutive_misses:
@@ -1876,6 +1881,7 @@ class KittingRun:
             if not res.ok:
                 misses += 1
                 missed_color = color
+                scramble_now = res.reason.startswith("no reachable")
                 self.failures[color] += 1
                 self.arm.gripper_open()
                 continue  # retry: observe again, choose again
@@ -2427,6 +2433,7 @@ def main(argv=None) -> int:
                 observe_at_hover=(args.observe_camera == "cam1") and not args.sim,
                 reset_on_error=not args.no_reset_on_error,
                 recover_protective_stop=not args.no_reset_on_error,
+                scramble_after_misses=2,
             )
             scrambler = (
                 VisionScrambler(arm, log)
