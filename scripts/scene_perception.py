@@ -271,7 +271,7 @@ class VisionConfig:
     blue_box: tuple = (100, 130, 100, 255, 40, 255)  # reject bin
     grey: tuple = (0, 179, 0, 60, 70, 190)  # source crate (the table is brighter, V > 190)
     blue: tuple = (95, 130, 110, 255, 50, 255)  # pieces
-    beige: tuple = (12, 35, 45, 255, 110, 235)
+    beige: tuple = (12, 35, 24, 255, 150, 255)
     black_v_max: int = 95  # pieces: darker than the crate floor (V ~ 147)
     crate_outer_m: tuple = (0.384, 0.284)  # crate incl. rim (long, short side)
     floor_shrink: float = 0.14  # fraction of the crate rect ignored at the border (rim, walls)
@@ -514,7 +514,7 @@ def detect_bins_global(
 
     out: dict[str, tuple[float, float]] = {}
     if crate_ok and crate_rect is not None:
-        out["source"] = p2t.to_xy(crate_rect[0][0] / w, crate_rect[0][1] / h, z=source_mid_z, img_shape=shape)
+        out["source"] = p2t.to_xy(crate_rect[0][0] / w, crate_rect[0][1] / h, z=source_floor_z, img_shape=shape)
         counts = count_pieces(img_bgr, crate_rect, cfg)
         pieces = locate_pieces(img_bgr, crate_rect, p2t, cfg, piece_z=piece_z)
     else:
@@ -687,7 +687,7 @@ class CameraScene:
             notes.append("source crate not found")
         pieces: tuple[PieceTarget, ...] = ()
         if reliable:
-            out["source"] = self.p2t.to_xy(rect[0][0] / w, rect[0][1] / h, z=source_mid_z, img_shape=shape)
+            out["source"] = self.p2t.to_xy(rect[0][0] / w, rect[0][1] / h, z=source_floor_z, img_shape=shape)
             counts = count_pieces(img, rect, cfg)
             pieces = locate_pieces(img, rect, self.p2t, cfg, piece_z=piece_z)
         else:

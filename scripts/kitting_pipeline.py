@@ -1209,6 +1209,23 @@ class KittingRun:
         if q_obs is not None and float(np.max(np.abs(arm.q() - q_obs))) > 0.05:
             arm.go_joints(q_obs, "to observe pose")
 
+    def _fit_source_reach(self, source_xy, kit_xy, reject_xy) -> tuple[tuple[float, float], list[str]]:
+        """Check preflight; if only source hover/travel sits slightly past UR3 reach, pull inward <= 4 cm toward base."""
+        arm = self.arm
+        source_xy = tuple(map(float, source_xy))
+        problems = arm.preflight(source_xy, kit_xy, reject_xy)
+        if problems and all(p.startswith("source ") for p in problems):
+            r = math.hypot(*source_xy)
+            if r > 0.10:
+                ux, uy = source_xy[0] / r, source_xy[1] / r
+                for step_mm in range(5, 45, 5):
+                    cand = (source_xy[0] - ux * (step_mm / 1000.0), source_xy[1] - uy * (step_mm / 1000.0))
+                    if not arm.preflight(cand, kit_xy, reject_xy):
+                        self.log.event("source_hover_clamped", detected=np.round(source_xy, 3).tolist(),
+                                       clamped=np.round(cand, 3).tolist(), inward_mm=step_mm)
+                        return cand, []
+        return source_xy, problems
+
     def _detect_bins_once(self) -> None:
         """Park out of cam2's view once at startup, detect all 3 bin centres globally, verify reachability, and lock in."""
         detector = self.bin_detector or getattr(self.scenes, "detect_bins", None)
@@ -1233,12 +1250,14 @@ class KittingRun:
         )
         if not scene.reliable:
             raise SafetyError("startup bin detection unreliable: " + "; ".join(scene.notes))
-        problems = arm.preflight(scene.source_xy, scene.kit_xy, scene.reject_xy)
+        kit_xy = tuple(map(float, scene.kit_xy))
+        reject_xy = tuple(map(float, scene.reject_xy))
+        source_xy, problems = self._fit_source_reach(scene.source_xy, kit_xy, reject_xy)
         if problems:
             raise SafetyError("detected bins failed preflight: " + "; ".join(problems))
-        st.source_xy = tuple(map(float, scene.source_xy))
-        st.kit_xy = tuple(map(float, scene.kit_xy))
-        st.reject_xy = tuple(map(float, scene.reject_xy))
+        st.source_xy = source_xy
+        st.kit_xy = kit_xy
+        st.reject_xy = reject_xy
 
     def _observe(self):
         """Move to observe pose (out of cam2 view, or hover over crate for cam1) and read scene."""
@@ -1258,9 +1277,10 @@ class KittingRun:
                 d = float(np.linalg.norm(np.subtract(xy, nominal)))
                 if np.shape(xy) != (2,) or not math.isfinite(d) or d > self.cfg.max_box_shift_m:
                     raise SafetyError(f"the {name} box is detected {d * 100:.0f} cm from where it should be: not believing it")
-            problems = arm.preflight(scene.source_xy, scene.kit_xy, scene.reject_xy)
+            source_xy, problems = self._fit_source_reach(scene.source_xy, scene.kit_xy, scene.reject_xy)
             if problems:
                 raise SafetyError("preflight: " + "; ".join(problems))
+            scene.source_xy = source_xy
         return scene
 
     def _hover(self, scene) -> None:
