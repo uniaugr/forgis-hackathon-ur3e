@@ -347,9 +347,18 @@ class Arm:
         self.joint_to(q1, "home")
 
     # -- gripper
+    @staticmethod
+    def _gripper_holding(state: dict) -> bool:
+        if state.get("grip_detected"):
+            return True
+        # Damiao gripper can clear grip_detected while stationary even when firmly holding a terminal block (25-75 mm).
+        w = state.get("width")
+        return w is not None and math.isfinite(w) and 0.020 <= float(w) <= 0.080
+
     def require_grip(self, held: bool) -> None:
         state = self.cell.gripper_state()
-        if state.get("busy") or state.get("grip_detected") is not held:
+        is_held = self._gripper_holding(state) if held else bool(state.get("grip_detected"))
+        if state.get("busy") or is_held is not held:
             raise SafetyError("grasp lost or unconfirmed" if held else "empty gripper not confirmed")
 
     def gripper_open(self) -> None:
@@ -1339,8 +1348,13 @@ class VisionScrambler:
             # Try starting slightly behind the piece (1.5 cm outward) to hook it, then directly on top, then slightly inward.
             for off_m in (-0.015, 0.0, 0.012):
                 start_xy = p_xy + unit_in * off_m
-                # Keep start point inside crate inner half-extents (~10.5 cm X x 15.5 cm Y) so fingers never hit walls.
-                if abs(start_xy[0] - centre[0]) > 0.105 or abs(start_xy[1] - centre[1]) > 0.155:
+                # Keep start point comfortably inside both detected and nominal crate inner bounds so fingers never hit walls.
+                if (
+                    abs(start_xy[0] - centre[0]) > 0.090
+                    or abs(start_xy[1] - centre[1]) > 0.130
+                    or abs(start_xy[0] - st.source_xy[0]) > 0.095
+                    or abs(start_xy[1] - st.source_xy[1]) > 0.135
+                ):
                     continue
                 rem = float(np.linalg.norm(centre - start_xy))
                 if rem < 0.02:
@@ -1821,7 +1835,7 @@ class KittingRun:
                 self.arm.gripper_open()
                 continue  # retry: observe again, choose again
             gs_hover = self.arm.cell.gripper_state()
-            if gs_hover.get("busy") or not gs_hover.get("grip_detected"):
+            if gs_hover.get("busy") or not self.arm._gripper_holding(gs_hover):
                 self.log.event("pick_dropped", target=color, where="hover")
                 misses += 1
                 missed_color = color
