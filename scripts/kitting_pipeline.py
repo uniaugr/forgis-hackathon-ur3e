@@ -1190,6 +1190,125 @@ class NoReset:
         return False
 
 
+class VisionScrambler:
+    """Closed-jaw inward drag to pull unreachable or edge pieces toward the crate centre.
+
+    Runs on a fresh reliable camera observation when the gripper is confirmed empty:
+    closes jaws at crate hover, enters crate vertically at centre (z = 0.08 m), slides over the target piece,
+    descends to contact_z (4 mm), drags toward the crate centre (up to 8 cm), lifts, exits at centre, and opens.
+    """
+
+    def __init__(
+        self,
+        arm: Arm,
+        log: EventLog,
+        contact_z: float = 0.004,
+        approach_z: float = 0.080,
+        stroke_m: float = 0.08,
+        speed: float = 0.05,
+    ) -> None:
+        self.arm, self.log = arm, log
+        self.contact_z = float(contact_z)
+        self.approach_z = float(approach_z)
+        self.stroke_m = float(stroke_m)
+        self.speed = float(speed)
+
+    def _plan(self, scene, color: str):
+        if not scene.reliable:
+            return None
+        pieces = getattr(scene, "pieces", ())
+        matching = [p for p in pieces if p.color == color]
+        if not matching:
+            return None
+        arm, st = self.arm, self.arm.st
+        centre = np.asarray(scene.source_xy, dtype=float)
+        contact_z = max(self.contact_z, arm.lim.min_tool_z + 0.001)
+        approach_z = max(self.approach_z, contact_z + 0.03)
+        hover = (*centre, st.hover_z)
+        try:
+            seed = ik.solve(ik.tool_down_T(hover, st.yaw), arm.offset, arm.q(), arm.jmin, arm.jmax)
+        except ik.IKError:
+            return None
+        # Prefer dragging pieces farther from the crate centre inward.
+        ordered = sorted(matching, key=lambda p: float(np.linalg.norm(np.asarray(p.xy) - centre)), reverse=True)
+        for p in ordered:
+            p_xy = np.asarray(p.xy, dtype=float)
+            delta = centre - p_xy
+            dist = float(np.linalg.norm(delta))
+            if dist < 0.02:
+                continue
+            unit_in = delta / dist
+            # Try starting slightly behind the piece (1.5 cm outward) to hook it, then directly on top, then slightly inward.
+            for off_m in (-0.015, 0.0, 0.012):
+                start_xy = p_xy + unit_in * off_m
+                # Keep start point inside crate inner half-extents (~10.5 cm X x 15.5 cm Y) so fingers never hit walls.
+                if abs(start_xy[0] - centre[0]) > 0.105 or abs(start_xy[1] - centre[1]) > 0.155:
+                    continue
+                rem = float(np.linalg.norm(centre - start_xy))
+                if rem < 0.02:
+                    continue
+                end_xy = start_xy + unit_in * min(rem, self.stroke_m)
+                path = [
+                    (*centre, approach_z),
+                    (*start_xy, approach_z),
+                    (*start_xy, contact_z),
+                    (*end_xy, contact_z),
+                    (*end_xy, approach_z),
+                    (*centre, approach_z),
+                    hover,
+                ]
+                q = seed
+                try:
+                    for xyz in path:
+                        seg = ik.plan_line(q, ik.tool_down_T(xyz, st.yaw), arm.offset, arm.jmin, arm.jmax)
+                        arm.check_path(seg, "scramble")
+                        q = seg[-1]
+                    return p, start_xy, end_xy, path
+                except (ik.IKError, SafetyError):
+                    continue
+        return None
+
+    def scramble(self, scene, color: str) -> bool:
+        plan = self._plan(scene, color)
+        if plan is None:
+            self.log.event("scramble_skipped", color=color, reason="no reachable drag path for visible piece")
+            return False
+        _, start_xy, end_xy, path = plan
+        self.arm.require_grip(False)
+        self.arm.go(path[-1], "scramble hover")
+        closed = self.arm.gripper_close()
+        self.arm.require_grip(False)
+        w = closed.get("width")
+        if w is not None and math.isfinite(w) and float(w) > 0.005:
+            self.arm.gripper_open()
+            raise SafetyError(f"scramble requires closed empty jaws (width={float(w)*1000:.1f} mm)")
+        self.log.event(
+            "scramble",
+            color=color,
+            start=np.round(start_xy, 3).tolist(),
+            end=np.round(end_xy, 3).tolist(),
+            contact_z=round(float(path[2][2]), 4),
+        )
+        try:
+            for label, xyz in zip(("enter", "extend", "contact", "drag", "lift", "centre", "hover"), path):
+                spd = self.speed if label in ("contact", "drag") else None
+                try:
+                    self.arm.line_to(xyz, what=f"scramble {label}", speed=spd)
+                except Exception as exc:
+                    if label in ("contact", "drag") and "stopped" in str(exc) and "from the target" in str(exc):
+                        st_now = self.arm.cell.state()
+                        if st_now.get("mode") == "ready" and float(np.linalg.norm(self.arm.tcp_xyz() - np.asarray(xyz))) <= 0.015:
+                            continue
+                    raise
+        finally:
+            try:
+                if self.arm.cell.state().get("mode") == "ready":
+                    self.arm.gripper_open()
+            except Exception:
+                pass
+        return True
+
+
 class EventLog:
     """events.jsonl (one line per event) + status.json (latest state, for the UI), both in `run_dir`."""
 
@@ -1848,6 +1967,8 @@ def main(argv=None) -> int:
     ap.add_argument("--time-limit", type=float, default=600.0)
     ap.add_argument("--no-reset-on-error", action="store_true",
                     help="disable automatic safe reset (return held piece to crate + park home) on mid-run errors")
+    ap.add_argument("--no-scramble", action="store_true",
+                    help="disable automatic closed-jaw inward scramble on missed/unreachable pieces")
     ap.add_argument("--run-dir", default=None, help="default runs/<timestamp>")
     args = ap.parse_args(argv)
     if args.groot_server is None:
@@ -2051,12 +2172,21 @@ def main(argv=None) -> int:
 
             cfg = RunConfig(
                 time_limit_s=args.time_limit,
+                max_resets=4,
                 require_inspect_pose=args.execute,
                 detect_bins_at_start=args.detect_bins and not args.sim,
                 observe_at_hover=(args.observe_camera == "cam1") and not args.sim,
                 reset_on_error=not args.no_reset_on_error,
             )
-            run = KittingRun(arm, picker, inspector, need, cfg, log, stop, scenes=scenes, bin_detector=bin_detector)
+            scrambler = (
+                VisionScrambler(arm, log)
+                if (not args.sim and not args.no_scramble and scenes is not None and args.observe_camera == "cam2")
+                else None
+            )
+            run = KittingRun(
+                arm, picker, inspector, need, cfg, log, stop,
+                scenes=scenes, bin_detector=bin_detector, scrambler=scrambler,
+            )
             result = run.run()
         finally:
             log.close()

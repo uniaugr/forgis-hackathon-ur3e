@@ -1214,3 +1214,41 @@ def test_reset_on_error_never_moves_when_robot_not_ready():
     assert not res.success
     # Must NOT open gripper or move arm when mode != "ready"
     assert cell.holding and len(cell.releases) == 0
+
+
+def test_vision_scrambler_closes_jaws_drags_inward_and_retries():
+    st, cell, arm = make(grasp_results=[False, False, True])
+    # First pick misses; scrambler closes empty jaws (2nd close -> False/empty), drags edge piece inward,
+    # then 2nd pick succeeds (3rd close -> True).
+    edge_piece = sp.PieceTarget("beige", (st.source_xy[0] + 0.05, st.source_xy[1] - 0.05), 0.0, 900.0, 1)
+    center_piece = sp.PieceTarget("beige", (st.source_xy[0], st.source_xy[1]), 0.0, 900.0, 1)
+
+    class ShiftingScenes:
+        def __init__(self):
+            self.scrambled = False
+
+        def observe(self):
+            p = center_piece if self.scrambled else edge_piece
+            return sp.Scene(st.source_xy, st.kit_xy, st.reject_xy, C(beige=1), [], True, (p,))
+
+    scenes = ShiftingScenes()
+    log = kp.EventLog(None)
+    scrambler = kp.VisionScrambler(arm, log)
+    orig_scramble = scrambler.scramble
+
+    def spy_scramble(scene, color):
+        ok = orig_scramble(scene, color)
+        if ok:
+            scenes.scrambled = True
+        return ok
+
+    scrambler.scramble = spy_scramble
+    res = kp.KittingRun(
+        arm, kp.VisionIKPicker(arm), kp.NullInspector(), {"beige": 1},
+        log=log, scenes=scenes, scrambler=scrambler,
+    ).run()
+    assert res.success, res.reason
+    assert scenes.scrambled and res.kit == {"beige": 1}
+    # Gripper must have been closed empty during scramble and reopened afterwards.
+    assert any(k == "gripper_close" and d is False for k, d in cell.log)
+    assert not cell.holding and cell.width > 0.08
