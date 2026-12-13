@@ -10,12 +10,29 @@ import numpy as np
 from defect_baselines import atlas_pair, read_image, rect_slice
 
 CAMERAS = {"front": "cam2", "back": "cam1"}
+CAM2_FULL_SENSOR_HW = (2840, 2840)
+CAM2_DATASET_ROI_HW = (1680, 2240)
+
+
+def _match_reference_frame(raw_bytes: bytes, view: str, expected_hw: tuple[int, int]) -> bytes:
+    """Crop full-sensor cam2 (2840x2840) to its centred 2240x1680 dataset ROI when the atlas uses dataset-mode refs."""
+    if view != "front" or expected_hw != CAM2_DATASET_ROI_HW:
+        return raw_bytes
+    arr = cv2.imdecode(np.frombuffer(raw_bytes, np.uint8), cv2.IMREAD_COLOR)
+    if arr is None or arr.shape[:2] != CAM2_FULL_SENSOR_HW:
+        return raw_bytes
+    ch, cw = CAM2_DATASET_ROI_HW
+    y0 = (arr.shape[0] - ch) // 2
+    x0 = (arr.shape[1] - cw) // 2
+    ok, enc = cv2.imencode(".jpg", arr[y0 : y0 + ch, x0 : x0 + cw], [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    return bytes(enc) if ok else raw_bytes
 
 
 class AtlasInspector:
     def __init__(self, cell, root, output, colors=("blue", "black", "beige")):
         self.cell, self.output, self.records = cell, Path(output), []
         self.atlases = {}
+        self.expected_hw: dict[str, tuple[int, int]] = {}
         for color in colors:
             folder = Path(root) / color
             config = json.loads((folder / "config.json").read_text())
@@ -24,7 +41,10 @@ class AtlasInspector:
             check = atlas_pair(references, spec, folder)
             if check["decision"] != "intact":
                 raise ValueError(f"Invalid {color} atlas: {check}")
-            self.atlases[color] = (spec, folder, {v: read_image(p) for v, p in references.items()})
+            loaded = {v: read_image(p) for v, p in references.items()}
+            for v, img in loaded.items():
+                self.expected_hw.setdefault(v, img.shape[:2])
+            self.atlases[color] = (spec, folder, loaded)
 
     def classify(self, paths):
         """Match both aligned housing patches in colour. Never assume the requested colour."""
@@ -59,7 +79,8 @@ class AtlasInspector:
         folder.mkdir(parents=True, exist_ok=False)
         paths = {v: folder / f"{v}.jpg" for v in CAMERAS}
         for v, camera in CAMERAS.items():
-            paths[v].write_bytes(bytes(self.cell.image(camera)))
+            raw = bytes(self.cell.image(camera))
+            paths[v].write_bytes(_match_reference_frame(raw, v, self.expected_hw.get(v, (0, 0))))
         try:
             result = self.classify(paths)
         except (ValueError, cv2.error) as exc:

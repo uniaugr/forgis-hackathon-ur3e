@@ -60,3 +60,19 @@ def test_scramble_cancelled_if_jaws_stay_open(monkeypatch):
     assert not result.success and "closed empty jaws" in result.reason
     assert not run.scrambler.moves
     np.testing.assert_array_equal(world.pieces[0].xy, before)
+
+
+def test_cam2_full_sensor_is_cropped_for_dataset_mode_atlas():
+    import cv2
+    from atlas_inspector import CAM2_DATASET_ROI_HW, CAM2_FULL_SENSOR_HW, _match_reference_frame
+
+    canvas = np.zeros((*CAM2_FULL_SENSOR_HW, 3), dtype=np.uint8)
+    canvas[:, :] = (0, 0, 255)
+    canvas[580 : 580 + 1680, 300 : 300 + 2240] = (0, 255, 0)
+    ok, raw = cv2.imencode(".jpg", canvas)
+    assert ok
+    cropped = _match_reference_frame(bytes(raw), "front", CAM2_DATASET_ROI_HW)
+    decoded = cv2.imdecode(np.frombuffer(cropped, np.uint8), cv2.IMREAD_COLOR)
+    assert decoded.shape[:2] == CAM2_DATASET_ROI_HW and decoded[8:-8, 8:-8, 1].min() > 240 and decoded[:, :, 1].mean() > 250
+    # Back view (cam1) is passed through untouched.
+    assert _match_reference_frame(b"raw-back", "back", (720, 1280)) == b"raw-back"

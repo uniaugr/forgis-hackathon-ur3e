@@ -48,14 +48,17 @@ def inspect_atlas_view(image_path: Path, spec: dict, base_dir: Path) -> dict:
     template = gray_ref[anchor]
     if float(template.std()) < 5:
         raise ValueError("Alignment anchor has too little contrast")
-    match = cv2.matchTemplate(gray_img, template, cv2.TM_CCOEFF_NORMED)
-    _, quality, _, (x, y) = cv2.minMaxLoc(match)
-    ref_y, ref_x = anchor
-    dx, dy = x - ref_x.start, y - ref_y.start
     min_alignment = float(spec["min_alignment"])
     max_shift = float(spec["max_shift_px"])
     if not (-1 <= min_alignment <= 1 and math.isfinite(max_shift) and max_shift >= 0):
         raise ValueError("Invalid alignment thresholds")
+    ref_y, ref_x = anchor
+    pad = int(math.ceil(max_shift))
+    sx0, sy0 = max(0, ref_x.start - pad), max(0, ref_y.start - pad)
+    sx1, sy1 = min(width, ref_x.stop + pad), min(height, ref_y.stop + pad)
+    match = cv2.matchTemplate(gray_img[sy0:sy1, sx0:sx1], template, cv2.TM_CCOEFF_NORMED)
+    _, quality, _, (mx, my) = cv2.minMaxLoc(match)
+    dx, dy = (sx0 + mx) - ref_x.start, (sy0 + my) - ref_y.start
     alignment = {
         "quality": float(quality) if math.isfinite(quality) else None,
         "offset_px": [dx, dy],
