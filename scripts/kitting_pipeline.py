@@ -1298,16 +1298,18 @@ class VisionScrambler:
         self,
         arm: Arm,
         log: EventLog,
-        contact_z: float = 0.004,
+        contact_z: float = 0.006,
         approach_z: float = 0.080,
         stroke_m: float = 0.08,
-        speed: float = 0.05,
+        speed: float = 0.04,
+        soft_contact_n: float = 18.0,
     ) -> None:
         self.arm, self.log = arm, log
         self.contact_z = float(contact_z)
         self.approach_z = float(approach_z)
         self.stroke_m = float(stroke_m)
         self.speed = float(speed)
+        self.soft_contact_n = float(soft_contact_n)
 
     def _plan(self, scene, color: str):
         if not scene.reliable:
@@ -1386,16 +1388,56 @@ class VisionScrambler:
             contact_z=round(float(path[2][2]), 4),
         )
         try:
-            for label, xyz in zip(("enter", "extend", "contact", "drag", "lift", "centre", "hover"), path):
-                spd = self.speed if label in ("contact", "drag") else None
+            self.arm.line_to(path[0], what="scramble enter")
+            self.arm.line_to(path[1], what="scramble extend")
+            # Wrench-guarded stepped descent to contact_z so touching a piece stops gently instead of protective_stop.
+            contact_z = float(path[2][2])
+            fz0 = VisionIKPicker._wrench_fz(self.arm.cell)
+            drag_z = contact_z
+            if fz0 is not None and float(path[1][2]) > contact_z + 0.018:
+                pre_z = max(contact_z + 0.016, 0.022)
+                self.arm.line_to((*start_xy, pre_z), what="scramble pre-contact", speed=self.speed)
+                fz0 = VisionIKPicker._wrench_fz(self.arm.cell)
+                step_zs = [z for z in (0.014, 0.011, 0.008) if contact_z + 0.0005 < z < pre_z] + [contact_z]
+                step_speed = min(self.speed, 0.025)
+            else:
+                step_zs = [contact_z]
+                step_speed = self.speed
+            aborted_contact = False
+            for z_step in step_zs:
                 try:
-                    self.arm.line_to(xyz, what=f"scramble {label}", speed=spd)
+                    self.arm.line_to((*start_xy, z_step), what="scramble contact", speed=step_speed)
                 except Exception as exc:
-                    if label in ("contact", "drag") and "stopped" in str(exc) and "from the target" in str(exc):
+                    if "stopped" in str(exc) and "from the target" in str(exc):
                         st_now = self.arm.cell.state()
-                        if st_now.get("mode") == "ready" and float(np.linalg.norm(self.arm.tcp_xyz() - np.asarray(xyz))) <= 0.015:
-                            continue
+                        if st_now.get("mode") == "ready" and float(np.linalg.norm(self.arm.tcp_xyz() - np.array([*start_xy, z_step]))) <= 0.015:
+                            drag_z = max(float(self.arm.tcp_xyz()[2]), contact_z)
+                            break
                     raise
+                if fz0 is not None:
+                    fz_now = VisionIKPicker._wrench_fz(self.arm.cell)
+                    if fz_now is not None and (fz_now - fz0) > self.soft_contact_n:
+                        self.log.event("scramble_soft_contact", color=color, z_mm=round(z_step * 1000, 1), delta_fz_n=round(fz_now - fz0, 1))
+                        aborted_contact = True
+                        break
+            if not aborted_contact:
+                drag_goal = (*end_xy, drag_z)
+                try:
+                    self.arm.line_to(drag_goal, what="scramble drag", speed=self.speed)
+                except Exception as exc:
+                    if "stopped" in str(exc) and "from the target" in str(exc):
+                        st_now = self.arm.cell.state()
+                        if st_now.get("mode") == "ready" and float(np.linalg.norm(self.arm.tcp_xyz() - np.asarray(drag_goal))) <= 0.025:
+                            pass
+                        else:
+                            raise
+                    else:
+                        raise
+                self.arm.line_to(path[4], what="scramble lift")
+            else:
+                self.arm.line_to(path[1], what="scramble backoff")
+            self.arm.line_to(path[5], what="scramble centre")
+            self.arm.line_to(path[6], what="scramble hover")
         finally:
             try:
                 if self.arm.cell.state().get("mode") == "ready":
@@ -1637,19 +1679,23 @@ class KittingRun:
             if mode != "ready":
                 self.log.event("reset_skipped", reason=f"mode={mode!r}")
                 return
-            # Lift straight up off contact before any lateral move.
+            # Lift straight up off contact before any lateral move; if far-crate reach blocks straight-up hover_z,
+            # lift to in_crate_z (0.08 m), slide horizontally to crate centre, then lift to hover_z.
             if arm.is_tool_down() and arm.tcp_xyz()[2] < st.hover_z - 0.01:
                 if recovered_from_pstop:
                     arm.gripper_open()
                 old_min_z = arm.lim.min_tool_z
                 arm.lim.min_tool_z = min(old_min_z, float(arm.tcp_xyz()[2]) - 0.002)
                 try:
-                    arm.line_to(
-                        (*arm.tcp_xyz()[:2], st.hover_z),
-                        yaw=ik.tool_yaw(arm.tcp_T()),
-                        speed=0.04,
-                        what="reset: lift off contact",
-                    )
+                    cur_xy = arm.tcp_xyz()[:2]
+                    cur_yaw = ik.tool_yaw(arm.tcp_T())
+                    try:
+                        arm.line_to((*cur_xy, st.hover_z), yaw=cur_yaw, speed=0.04, what="reset: lift off contact")
+                    except (ik.IKError, SafetyError):
+                        mid_z = max(0.080, float(arm.tcp_xyz()[2]) + 0.015)
+                        arm.line_to((*cur_xy, mid_z), yaw=cur_yaw, speed=0.04, what="reset: lift inside crate")
+                        arm.line_to((*st.source_xy, mid_z), yaw=cur_yaw, speed=0.06, what="reset: slide to crate centre")
+                        arm.line_to((*st.source_xy, st.hover_z), yaw=cur_yaw, speed=0.06, what="reset: exit crate")
                 finally:
                     arm.lim.min_tool_z = old_min_z
             gs = cell.gripper_state()
