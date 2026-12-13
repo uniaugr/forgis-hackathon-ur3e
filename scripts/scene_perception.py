@@ -272,7 +272,7 @@ class VisionConfig:
     grey: tuple = (0, 179, 0, 60, 70, 190)  # source crate (the table is brighter, V > 190)
     blue: tuple = (95, 130, 110, 255, 50, 255)  # pieces
     beige: tuple = (12, 35, 24, 255, 150, 255)
-    black_v_max: int = 95  # pieces: darker than the crate floor (V ~ 147)
+    black_v_max: int = 120  # pieces: darker than the crate floor (V ~ 147)
     crate_outer_m: tuple = (0.384, 0.284)  # crate incl. rim (long, short side)
     floor_shrink: float = 0.14  # fraction of the crate rect ignored at the border (rim, walls)
     # typical top-down area of ONE piece lying flat, in m^2 (measured on the real frame; adjust with --image)

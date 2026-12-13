@@ -1693,8 +1693,11 @@ class KittingRun:
                         arm.line_to((*cur_xy, st.hover_z), yaw=cur_yaw, speed=0.04, what="reset: lift off contact")
                     except (ik.IKError, SafetyError):
                         mid_z = max(0.080, float(arm.tcp_xyz()[2]) + 0.015)
-                        arm.line_to((*cur_xy, mid_z), yaw=cur_yaw, speed=0.04, what="reset: lift inside crate")
-                        arm.line_to((*st.source_xy, mid_z), yaw=cur_yaw, speed=0.06, what="reset: slide to crate centre")
+                        try:
+                            arm.line_to((*cur_xy, mid_z), yaw=cur_yaw, speed=0.04, what="reset: lift inside crate")
+                            arm.line_to((*st.source_xy, mid_z), yaw=cur_yaw, speed=0.06, what="reset: slide to crate centre")
+                        except (ik.IKError, SafetyError):
+                            arm.line_to((*st.source_xy, mid_z), yaw=cur_yaw, speed=0.05, what="reset: inward-up exit")
                         arm.line_to((*st.source_xy, st.hover_z), yaw=cur_yaw, speed=0.06, what="reset: exit crate")
                 finally:
                     arm.lim.min_tool_z = old_min_z
