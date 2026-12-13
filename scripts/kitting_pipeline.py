@@ -457,7 +457,7 @@ class VisionIKPicker:
         def _rank(p):
             dx = abs(p.xy[0] - source_xy[0])
             dy = abs(p.xy[1] - source_xy[1])
-            in_edge_zone = dx > 0.075 or dy > 0.120
+            in_edge_zone = dx > 0.075 or dy > 0.105
             return (in_edge_zone, self._failed_near(color, p.xy), math.hypot(dx, dy), p.estimated_count > 1)
 
         ordered = sorted(matching, key=_rank)
@@ -1649,12 +1649,19 @@ class KittingRun:
                 self.failures[color] += 1
                 self.arm.gripper_open()
                 continue  # retry: observe again, choose again
+            gs_hover = self.arm.cell.gripper_state()
+            if gs_hover.get("busy") or not gs_hover.get("grip_detected"):
+                self.log.event("pick_dropped", target=color, where="hover")
+                misses += 1
+                missed_color = color
+                self.failures[color] += 1
+                self.arm.gripper_open()
+                continue  # block slipped back into the grey crate while moving to hover
             misses = 0
             self.failures.pop(color, None)
 
             needed = [c for c, n in self.remaining.items() if n > 0]
             self._set(Phase.INSPECT, target=color)
-            self.arm.require_grip(True)
             self._inspect_pose()
             self._guard()
             self.arm.require_grip(True)

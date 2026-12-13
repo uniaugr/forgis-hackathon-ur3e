@@ -1268,3 +1268,21 @@ def test_vision_scrambler_closes_jaws_drags_inward_and_retries():
     # Gripper must have been closed empty during scramble and reopened afterwards.
     assert any(k == "gripper_close" and d is False for k, d in cell.log)
     assert not cell.holding and cell.width > 0.08
+
+
+def test_grasp_lost_returning_to_hover_retries_instead_of_aborting():
+    st, cell, arm = make(grasp_results=[True, True])
+    orig_go = arm.go
+    dropped_once = {"done": False}
+
+    def drop_on_first_post_pick_hover(xyz, what="", **kw):
+        orig_go(xyz, what, **kw)
+        if what == "hover above the grey box" and cell.holding and not dropped_once["done"]:
+            dropped_once["done"] = True
+            cell.holding = False
+
+    arm.go = drop_on_first_post_pick_hover
+    res = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}).run()
+    assert res.success, res.reason
+    assert dropped_once["done"] and res.picks == 2 and res.kit == {"blue": 1}
+
