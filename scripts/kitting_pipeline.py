@@ -447,7 +447,7 @@ class VisionIKPicker:
         self._scene = scene
 
     def _effective_grasp_z(self) -> float:
-        z = 0.0015 if self.grasp_z is None else float(self.grasp_z)
+        z = 0.00175 if self.grasp_z is None else float(self.grasp_z)
         return max(z, self.arm.lim.min_tool_z)
 
     def _failed_near(self, color: str, xy: tuple[float, float]) -> bool:
@@ -1322,7 +1322,7 @@ class VisionScrambler:
         self,
         arm: Arm,
         log: EventLog,
-        contact_z: float = 0.0015,
+        contact_z: float = 0.00175,
         approach_z: float = 0.080,
         stroke_m: float = 0.07,
         speed: float = 0.04,
