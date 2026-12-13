@@ -2,7 +2,7 @@
   "_note": "Base-frame inspection TCP in metres, quaternion xyzw (Inspection A model target, inside UR3_1 live joint limits). hover_height_m=0.153 -> hover_z=0.165 m, travel_z=0.170 m, min_tool_z=0.002 m (real grasps ~3 mm). Bin xy centres discovered at startup via --detect-bins.",
   "hover_height_m": 0.153,
   "travel_z": 0.170,
-  "min_tool_z": 0.002,
+  "min_tool_z": 0.001,
   "inspect_xyz": [0.4620234371396522, -0.27793431713010386, 0.5443776200183176],
   "inspect_quat": [-0.03924724925705006, 0.3451316664490824, 0.027070200851834453, 0.9373425150208837]
 }

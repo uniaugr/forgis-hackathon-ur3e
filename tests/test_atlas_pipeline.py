@@ -45,6 +45,15 @@ def test_unreadable_pair_never_accepted(tmp_path):
     assert verdict.unavailable and verdict.decision != "kit"
 
 
+def test_atlas_inconclusive_treated_as_defective_and_continues(tmp_path, monkeypatch):
+    demo.fixtures(tmp_path)
+    piece = SimpleNamespace(color="blue", defective=False, id=1)
+    atlas = AtlasInspector(demo.PairedCamera(SimpleNamespace(held=piece)), tmp_path, tmp_path / "pairs")
+    monkeypatch.setattr(atlas, "classify", lambda paths: {"decision": "inconclusive", "color": "unknown", "views": {}})
+    verdict = atlas.inspect("blue", ["blue"])
+    assert not verdict.unavailable and verdict.is_defective and verdict.decision == "reject"
+
+
 def test_invalid_reference_fails_preflight(tmp_path):
     demo.fixtures(tmp_path)
     (tmp_path / "blue" / "front.png").write_bytes(b"bad")

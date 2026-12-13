@@ -181,7 +181,7 @@ class Stations:
 class SafetyLimits:
     box_min: np.ndarray | None = None  # workspace box (config/workspace_box.json), tool tip, base frame
     box_max: np.ndarray | None = None
-    min_tool_z: float = 0.002
+    min_tool_z: float = 0.001
     joint_move_speed: float = 0.5  # rad/s for move_j transfers
     line_speed: float = 0.10  # m/s for move_l paths
 

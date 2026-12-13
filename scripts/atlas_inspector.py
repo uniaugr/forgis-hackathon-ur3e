@@ -90,7 +90,9 @@ class AtlasInspector:
         self.records.append((folder, result))
         color, decision = result["color"], result["decision"]
         if decision == "inconclusive":
-            return Verdict("unknown", False, 0., "reject", f"Atlas inconclusive: {folder}", unavailable=True)
+            if "error" in result:
+                return Verdict("unknown", False, 0., "reject", f"Atlas unreadable: {folder}", unavailable=True)
+            return Verdict("unknown", True, 1., "reject", f"Atlas inconclusive (treated as defective): {folder}")
         broken = decision == "broken"
         action = "reject" if broken else "kit" if color in needed else "return_to_source"
         # The pipeline confidence gate here represents conclusive / inconclusive only.
