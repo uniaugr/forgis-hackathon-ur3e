@@ -2,6 +2,12 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
+## 2026-12-13 — Startup global bin detection, wrist-cam piece counting & full pipeline evaluation (joseph/pipeline-shell)
+- Added `detect_bins_global()`, `count_pieces_wrist()`, `WristCameraScene`, and `PixelToTable.from_cam_overhead()` (auto-matching `2840x2840` vs `2240x1680` `cam2` aspect ratio) in `scripts/scene_perception.py`.
+- Wired `--detect-bins`, `--observe-camera cam1|cam2`, and `--homography-from-layout` into `scripts/kitting_pipeline.py` and `run_check_only()`. At startup, `--detect-bins` parks aside once, masks `cam2` to `workspace_box` (filtering off-table clutter like chairs), locates all three bins, preflights them, and locks them into `stations`.
+- Fixed a masking bug caught on captured `before_cam2.jpg`/`after_cam2.jpg`: only exclude the grey crate hull when `crate_ok` is true so an arm-merged grey blob does not mask out the kit/reject bins.
+- Evaluation: 132 offline tests pass; `--sim` completes the 5-piece kit cleanly when workspace box encloses the inspection arc; captured `before_cam1.jpg`/`after_cam1.jpg` count `{blue: 5, beige: 2, black: 4}`; `before_cam2.jpg` finds kit `[0.154, -0.302]` & reject `[0.198, -0.118]` while properly rejecting arm-occluded crate; Atlas self-check passes for all 3 colours; live read-only `--check-only` connected to `UR3_1` + `groot-inference:5558` (first jump 0.72 deg, zero motion) and confirmed remaining physical blockers (unreachable `inspect_xyz`/`inspect_quat` + `z=0.525 > 0.44`, out-of-box `HOME_JOINTS` `x=-0.085 < -0.02`, uncalibrated `overhead_homography.json`, and VLA grasp quality).
+
 ## 2026-12-13 — Vision-IK fallback picker and VLA circuit-breaker (joseph/pipeline-shell)
 - Added `PieceTarget` and `locate_pieces()` in `scripts/scene_perception.py` so `CameraScene.observe_image()` outputs base-frame `(x, y)` and narrow-axis pinch yaw for every detected piece in the grey box (`Scene.pieces`).
 - Added `VisionIKPicker` and `FallbackPicker` in `scripts/kitting_pipeline.py`:

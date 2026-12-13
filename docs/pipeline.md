@@ -44,15 +44,14 @@ Reach (sim-twin layout, tool down): at most z = 0.20 m above the source crate, s
 re-checks reachability for the *detected* box centres every cycle and refuses what does not fit.
 
 ## Perception (`scripts/scene_perception.py`)
-Classical colour segmentation on the head camera (cam2), no model. Needs the arm OUT of view (it is grey like the crate).
-- **Calibration** (not done yet): `python scripts/calibrate_overhead.py` (freedrive the tip onto 6 marks, then click them in the
-  image) -> `config/overhead_homography.json`, pixel -> base xy. One plane height only: a few cm of parallax remain for boxes at
-  other rim heights.
-- **Boxes**: green = kit, blue = reject (searched near their nominal place), grey = source crate (hull of the blob, must look
-  like the crate: aspect and size, else the view is "unreliable" and the run stops after 2 tries, never guesses).
-  A detected centre farther than 6 cm from its nominal place is refused. Any missing box makes the whole observation unreliable. Nominal coordinates are for diagnostics only.
-- **Counts**: area / typical piece area per colour; scale comes from the crate itself. Tuned on ONE real frame
-  (`captures/real_ref/cam2_live.jpg`: 3 blue, 2 beige found; black was inflated by the gripper in that frame). Check under the
+Classical colour segmentation, no model. Two modes are supported:
+- **Calibration**: `python scripts/calibrate_overhead.py` (freedrive the tip onto 6 marks, then click them in the
+  image) -> `config/overhead_homography.json`, pixel -> base xy (~2 mm accuracy on one plane height). For quick testing before calibration, `--homography-from-layout` bootstraps a homography from `config/sim_layout.json`'s `cam_overhead` extrinsics (~1-2 cm accuracy; auto-detects `2840x2840` full-sensor vs `2240x1680` dataset-crop aspect ratio).
+- **Startup global bin detection (`--detect-bins`)**: parks the arm out of `cam2`'s view (`observe_joints` / `home_joints`) once at startup, masks to `workspace_box` (ignoring off-table clutter such as chairs), finds the grey source crate (validated by physical size & aspect ratio), then finds the green kit and blue reject bins outside it, preflight-checks all three detected centres, and locks them into `stations` for the run. Does not require pre-measured bin `(x, y)` in `config/stations.json`.
+- **Per-cycle observation (`--observe-camera cam2|cam1`)**:
+  - `cam2` (default): parks aside each cycle, re-checks box centres (refuses > 6 cm drift), counts pieces, and populates `Scene.pieces` (table-frame `(x, y, yaw)` needed by `VisionIKPicker` / `--picker auto` fallback).
+  - `cam1`: moves straight to hover over the grey box centre and counts pieces from the wrist camera (`count_pieces_wrist`, excluding dark gripper fingers at the top border). Faster and avoids parking aside every cycle, but does not produce table-frame piece `(x, y)` for `VisionIKPicker` fallback. Note: assumes the arm is hovering over the grey crate (a bare shaded white table without a crate can look grey).
+- **Counts**: area / typical piece area per colour; scale comes from the crate itself. Check under the
   demo lighting: `python scripts/scene_perception.py --image frame.jpg --out overlay.jpg`. Touching same-colour pieces are
   estimated; pieces under something are not seen.
 
@@ -86,9 +85,9 @@ and detailed scores are saved in the run's `inspection/` folder. The older HTTP 
 bash scripts/run_groot_tunnel.sh 5558                                                        # terminal 1: tunnel to groot-inference
 export GROOT_API_TOKEN="$(ssh -F ~/.brev/ssh_config groot-inference cat ~/.groot_server_token)"
 uv run python scripts/kitting_pipeline.py --sim --instruction "3 blue, 1 black, 1 beige"     # pure simulation, no network
-uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beige" --check-only  # live read-only preflight + VLA probe
+uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beige" --detect-bins --homography-from-layout --check-only  # live read-only preflight + perception + VLA probe
 uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beige"           # DRY RUN, live reads only
-uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beige" --execute # moves the arm
+uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beige" --detect-bins --execute  # moves the arm
 ```
 `--groot-server` defaults to `$GROOT_SERVER` or `127.0.0.1:5558` (the live `groot-inference` port), and `.env` is auto-loaded when present. `GrootPicker` uses a 2.0 s stationary servo hold tail (capped at 2.9 s) plus a fresh 2.9 s hold before `gripper_close()`, a 0.30 gripper close threshold (real `ur3_strict` blocks close to 0.36..0.79), and a 900-step / 90 s pick budget.
 - `PickPolicy`:
@@ -96,9 +95,8 @@ uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beig
   - `VisionIKPicker` (`--picker vision`): classical overhead colour-segmentation + oriented narrow-axis grasp + IK-verified straight-line descend/close/lift fallback, using `scene_perception.locate_pieces()` (`Scene.pieces`). Verifies the full transit → grasp → lift line before moving, prefers isolated pieces near the crate centre, and skips spots that previously missed.
   - `FallbackPicker` (`--picker auto`, now the default, or `--picker groot --fallback vision`): tries `GrootPicker` first; if the VLA times out, misses, or fails inference (never on robot `SafetyError`/`CellError`/`RunInterrupted`), recovers safely to hover and hands the pick to `VisionIKPicker`. After `--vla-fallback-after` consecutive VLA failures (default `2`; `0` disables sticky switch), stays on `VisionIKPicker` for the rest of the run. If the GR00T server is unreachable at startup in `--picker auto`, starts directly in `VisionIKPicker` mode.
   - `ScriptedPicker` (`--picker scripted`): open-loop test/sim fallback (refused under `--execute`).
-- `--execute` needs: `config/workspace_box.json`, `config/stations.json` (incl. `inspect_xyz`), `config/overhead_homography.json`,
-  `--picker auto|groot|vision`, the atlas or HTTP inspector and someone at the emergency stop. The station file must include
-  `source_xy`, `kit_xy`, `reject_xy`, `source_floor_z`, `source_top_z`, `kit_top_z`, `reject_top_z` and `inspect_xyz` for execution. Dry run simulates every motion on a virtual copy of the arm (`scripts/fake_cell.py`, using the live cell's real `capabilities()` joint limits and fitted tool offset).
+- `--execute` needs: `config/workspace_box.json`, `config/stations.json` (incl. `inspect_xyz`; measured bin `(x, y)` can be replaced at runtime by `--detect-bins`), `config/overhead_homography.json` (or `--homography-from-layout`),
+  `--picker auto|groot|vision`, the atlas or HTTP inspector and someone at the emergency stop. Dry run simulates every motion on a virtual copy of the arm (`scripts/fake_cell.py`, using the live cell's real `capabilities()` joint limits and fitted tool offset).
 Outputs: `runs/<ts>/events.jsonl` and `runs/<ts>/status.json` (phase, counts, elapsed; poll it from a UI).
 
 ## Open questions / before the first real run

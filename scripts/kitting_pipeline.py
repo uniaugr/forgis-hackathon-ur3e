@@ -783,6 +783,8 @@ class RunConfig:
     max_box_shift_m: float = 0.06  # a detected box centre farther than this from its nominal place is not believed
     max_unreliable_views: int = 2  # observations in a row where the crate could not be found
     require_inspect_pose: bool = False  # True for real runs: the held piece must be shown to the head camera
+    detect_bins_at_start: bool = False  # True: globally detect all 3 bin centres from cam2 once at startup
+    observe_at_hover: bool = False  # True: observe/count pieces from hover over grey box (e.g. wrist cam1)
 
 
 @dataclass
@@ -861,7 +863,7 @@ class RunInterrupted(Exception):
 class KittingRun:
     def __init__(self, arm: Arm, picker: PickPolicy, inspector: Inspector, need: dict[str, int], cfg: RunConfig | None = None,
                  log: EventLog | None = None, stop: threading.Event | None = None, clock=time.monotonic,
-                 scenes=None, resetter=None, scrambler=None) -> None:
+                 scenes=None, resetter=None, scrambler=None, bin_detector=None) -> None:
         self.arm, self.picker, self.inspector = arm, picker, inspector
         self.cfg, self.log, self.stop, self.clock = cfg or RunConfig(), log or EventLog(None), stop or threading.Event(), clock
         if not need or any(c not in STOCK or type(n) is not int or not 0 < n <= STOCK[c] for c, n in need.items()):
@@ -876,6 +878,7 @@ class KittingRun:
         self.scenes = scenes if scenes is not None else BookkeepingScene(arm.st, self.stock)
         self.resetter = resetter or NoReset()
         self.scrambler = scrambler
+        self.bin_detector = bin_detector
         self.failures: Counter = Counter()
         self.picks = 0
         self.phase = Phase.IDLE
@@ -890,15 +893,53 @@ class KittingRun:
         self.log.status(phase=phase.value, need=dict(self.need), kit=dict(self.kit), rejected=dict(self.rejected),
                         picks=self.picks, elapsed_s=round(self.clock() - self.t0, 1), **info)
 
-    def _observe(self):
-        """Arm out of the way, then look: box centres + piece counts. Boxes far from where they belong are refused."""
+    def _park_for_overhead(self) -> None:
         arm, st = self.arm, self.arm.st
-        self._set(Phase.OBSERVE)
         q_obs = None if st.observe_joints is None else np.array(st.observe_joints)
         if q_obs is None:
             q_obs = arm.home_joints()
         if q_obs is not None and float(np.max(np.abs(arm.q() - q_obs))) > 0.05:
             arm.go_joints(q_obs, "to observe pose")
+
+    def _detect_bins_once(self) -> None:
+        """Park out of cam2's view once at startup, detect all 3 bin centres globally, verify reachability, and lock in."""
+        detector = self.bin_detector or getattr(self.scenes, "detect_bins", None)
+        if detector is None:
+            raise SafetyError("startup bin detection requested, but no overhead camera detector is configured")
+        arm, st = self.arm, self.arm.st
+        self._set(Phase.OBSERVE, startup_bin_detect=True)
+        self._park_for_overhead()
+        ws_xy = (
+            ((float(arm.lim.box_min[0]), float(arm.lim.box_min[1])), (float(arm.lim.box_max[0]), float(arm.lim.box_max[1])))
+            if arm.lim.box_min is not None and arm.lim.box_max is not None
+            else None
+        )
+        scene = detector(ws_xy)
+        self.log.event(
+            "bins_detected",
+            source=np.round(scene.source_xy, 3).tolist(),
+            kit=np.round(scene.kit_xy, 3).tolist(),
+            reject=np.round(scene.reject_xy, 3).tolist(),
+            reliable=scene.reliable,
+            notes=scene.notes,
+        )
+        if not scene.reliable:
+            raise SafetyError("startup bin detection unreliable: " + "; ".join(scene.notes))
+        problems = arm.preflight(scene.source_xy, scene.kit_xy, scene.reject_xy)
+        if problems:
+            raise SafetyError("detected bins failed preflight: " + "; ".join(problems))
+        st.source_xy = tuple(map(float, scene.source_xy))
+        st.kit_xy = tuple(map(float, scene.kit_xy))
+        st.reject_xy = tuple(map(float, scene.reject_xy))
+
+    def _observe(self):
+        """Move to observe pose (out of cam2 view, or hover over crate for cam1) and read scene."""
+        arm, st = self.arm, self.arm.st
+        self._set(Phase.OBSERVE)
+        if self.cfg.observe_at_hover:
+            arm.go((*st.source_xy, st.hover_z), "to hover observe pose")
+        else:
+            self._park_for_overhead()
         scene = self.scenes.observe()
         self.log.event("observe", source=np.round(scene.source_xy, 3).tolist(), kit=np.round(scene.kit_xy, 3).tolist(),
                        reject=np.round(scene.reject_xy, 3).tolist(), counts=dict(scene.counts), reliable=scene.reliable,
@@ -979,6 +1020,8 @@ class KittingRun:
             self.arm.require_grip(False)
             if self.cfg.require_inspect_pose and self.arm.st.inspect_xyz is None:
                 raise SafetyError("the check position is not decided yet (config/stations.json: inspect_xyz)")
+            if self.cfg.detect_bins_at_start:
+                self._detect_bins_once()
             return self._loop()
         except (KeyboardInterrupt, Exception) as exc:
             self._halt()
@@ -1155,10 +1198,31 @@ def load_dotenv(path: Path | None = None) -> None:
             os.environ.setdefault(key, val)
 
 
+def _load_overhead_p2t(cell, allow_layout_bootstrap: bool, raw_cam2: np.ndarray | None = None):
+    """Load overhead pixel->table homography from file, or bootstrap from sim_layout.json if enabled."""
+    from scene_perception import PixelToTable  # noqa: PLC0415
+
+    if HOMOGRAPHY_FILE.exists():
+        return PixelToTable.load(), str(HOMOGRAPHY_FILE.relative_to(REPO))
+    if not allow_layout_bootstrap:
+        return None, None
+    dataset_crop = False
+    try:
+        frame = raw_cam2 if raw_cam2 is not None else np.asarray(cell.image_array("cam2"))
+        if frame.ndim >= 2:
+            h, w = frame.shape[:2]
+            dataset_crop = (w != h)
+    except Exception:
+        dataset_crop = False
+    mode = "4:3 dataset crop" if dataset_crop else "1:1 full sensor"
+    return PixelToTable.from_cam_overhead(dataset_crop=dataset_crop), f"config/sim_layout.json ({mode} bootstrap)"
+
+
 def run_check_only(cell, arm: Arm, stations: Stations, box, policy, need: dict[str, int],
                    args: argparse.Namespace) -> int:
     """Read-only readiness check against the live cell and live GR00T server. Never moves the arm."""
     import groot_policy_client as gpc  # noqa: PLC0415
+    from scene_perception import count_pieces_wrist, detect_bins_global  # noqa: PLC0415
 
     report: dict = {"live_ready": True, "blockers": []}
     st = cell.state()
@@ -1179,9 +1243,11 @@ def run_check_only(cell, arm: Arm, stations: Stations, box, policy, need: dict[s
         report["blockers"].append(f"robot mode is {st.get('mode')!r} (must be 'ready')")
 
     cams = {}
+    raw_frames: dict[str, np.ndarray] = {}
     for cam in (gpc.CAM_OVERHEAD, gpc.CAM_WRIST):
         t0 = time.monotonic()
         raw = np.asarray(cell.image_array(cam))
+        raw_frames[cam] = raw
         fmt = gpc.format_camera_frame(raw, cam)
         cams[cam] = {
             "raw_shape": list(raw.shape),
@@ -1189,6 +1255,37 @@ def run_check_only(cell, arm: Arm, stations: Stations, box, policy, need: dict[s
             "read_s": round(time.monotonic() - t0, 3),
         }
     report["cameras"] = cams
+
+    # Read-only perception diagnostics on current live frames
+    wrist_counts, wrist_ok, wrist_notes = count_pieces_wrist(raw_frames[gpc.CAM_WRIST])
+    report["wrist_vision"] = {
+        "counts": dict(wrist_counts),
+        "reliable": wrist_ok,
+        "notes": wrist_notes,
+    }
+    p2t, p2t_source = _load_overhead_p2t(cell, args.homography_from_layout, raw_cam2=raw_frames[gpc.CAM_OVERHEAD])
+    if p2t is not None:
+        ws_xy = (
+            ((float(box[0][0]), float(box[0][1])), (float(box[1][0]), float(box[1][1])))
+            if box is not None
+            else None
+        )
+        bin_scene = detect_bins_global(
+            raw_frames[gpc.CAM_OVERHEAD],
+            p2t,
+            workspace_xy=ws_xy,
+            nominal_stations=stations,
+        )
+        report["overhead_bin_detect"] = {
+            "homography_source": p2t_source,
+            "source_xy": np.round(bin_scene.source_xy, 3).tolist(),
+            "kit_xy": np.round(bin_scene.kit_xy, 3).tolist(),
+            "reject_xy": np.round(bin_scene.reject_xy, 3).tolist(),
+            "counts": dict(bin_scene.counts),
+            "pieces_detected": len(bin_scene.pieces),
+            "reliable": bin_scene.reliable,
+            "notes": bin_scene.notes,
+        }
 
     if policy is not None:
         first_color = next(iter(need))
@@ -1226,18 +1323,24 @@ def run_check_only(cell, arm: Arm, stations: Stations, box, policy, need: dict[s
     report["config"] = {
         "workspace_box": box is not None,
         "stations_calibrated": stations.calibrated,
+        "detect_bins_at_start": args.detect_bins,
+        "observe_camera": args.observe_camera,
         "inspect_pose_set": stations.inspect_xyz is not None,
         "overhead_homography": HOMOGRAPHY_FILE.exists(),
+        "homography_source": p2t_source,
         "atlas_configs": {c: (args.atlas_root / c / "config.json").exists() for c in COLORS},
     }
     if box is None:
         report["blockers"].append("missing config/workspace_box.json (or --box)")
-    if not stations.calibrated:
-        report["blockers"].append("config/stations.json missing measured bin positions/heights")
+    if not stations.calibrated and not args.detect_bins:
+        report["blockers"].append("config/stations.json missing measured bin positions/heights (or pass --detect-bins)")
     if stations.inspect_xyz is None:
         report["blockers"].append("config/stations.json missing inspect_xyz")
-    if args.vision != "none" and not HOMOGRAPHY_FILE.exists():
-        report["blockers"].append("missing config/overhead_homography.json (run scripts/calibrate_overhead.py)")
+    needs_overhead = args.detect_bins or (args.vision != "none" and args.observe_camera == "cam2")
+    if needs_overhead and p2t is None:
+        report["blockers"].append(
+            "missing config/overhead_homography.json (run scripts/calibrate_overhead.py, or pass --homography-from-layout)"
+        )
     if args.inspector == "atlas":
         missing_atlas = [c for c, ok in report["config"]["atlas_configs"].items() if not ok]
         if missing_atlas:
@@ -1253,8 +1356,14 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--instruction", required=True, help='the colour recipe, e.g. "3 blue, 1 black, 1 beige"')
     ap.add_argument("--vision", choices=("auto", "camera", "none"), default="auto",
-                    help="box centres + piece counts from the head camera (needs config/overhead_homography.json), or nominal "
+                    help="box centres + piece counts from camera (needs homography for cam2), or nominal "
                          "positions + our own tally. auto: camera when calibrated")
+    ap.add_argument("--detect-bins", action="store_true",
+                    help="park out of cam2 view once at startup, globally detect all 3 bin centres inside workspace_box, and lock them in")
+    ap.add_argument("--observe-camera", choices=("cam1", "cam2"), default="cam2",
+                    help="camera for per-cycle piece counting: cam2 (park aside, full scene + piece xy for Vision-IK) or cam1 (wrist cam at hover)")
+    ap.add_argument("--homography-from-layout", action="store_true",
+                    help="bootstrap overhead pixel->table homography from config/sim_layout.json when config/overhead_homography.json is missing")
     ap.add_argument("--sim", action="store_true", help="pure simulation: no network, scripted picker, null inspector")
     ap.add_argument("--execute", action="store_true", help="really move the arm (default: dry run on the live cell, nothing sent)")
     ap.add_argument("--check-only", action="store_true",
@@ -1290,6 +1399,10 @@ def main(argv=None) -> int:
         ap.error("--execute and --check-only cannot be combined")
     if args.execute and (args.sim or args.picker == "scripted" or args.inspector == "none"):
         ap.error("--execute requires --picker auto|groot|vision and an atlas or HTTP inspector")
+    if args.picker == "vision" and args.observe_camera == "cam1":
+        ap.error("--picker vision requires --observe-camera cam2 (needs table-frame piece coordinates)")
+    if args.detect_bins and args.vision == "none":
+        ap.error("--detect-bins cannot be combined with --vision none")
     if not math.isfinite(args.time_limit) or args.time_limit <= 0:
         ap.error("--time-limit must be finite and positive")
 
@@ -1323,12 +1436,13 @@ def main(argv=None) -> int:
         if args.execute:
             if box is None:
                 sys.exit("no workspace box: run scripts/measure_workspace.py first (or --box). Refusing to move the arm.")
-            if not stations.calibrated:
-                sys.exit("config/stations.json is missing or incomplete: the bin positions are still the sim twin's. Teach them first (docs/pipeline.md).")
+            if not stations.calibrated and not args.detect_bins:
+                sys.exit("config/stations.json is missing or incomplete: teach bin positions first (docs/pipeline.md) or pass --detect-bins.")
             if stations.inspect_xyz is None:
                 sys.exit("the check position is not decided yet: set inspect_xyz (and inspect_yaw) in config/stations.json.")
-            if args.vision == "none" or not HOMOGRAPHY_FILE.exists():
-                sys.exit("no camera calibration: run scripts/calibrate_overhead.py first. Refusing to move the arm.")
+            needs_overhead = args.detect_bins or args.observe_camera == "cam2"
+            if args.vision == "none" or (needs_overhead and not HOMOGRAPHY_FILE.exists() and not args.homography_from_layout):
+                sys.exit("no camera calibration: run scripts/calibrate_overhead.py first (or pass --homography-from-layout). Refusing to move the arm.")
             if input("Someone at the emergency stop and the area clear? Enter to start, anything else + Enter quits: ").strip():
                 return 0
             cell = live
@@ -1381,6 +1495,12 @@ def main(argv=None) -> int:
         if args.check_only:
             return run_check_only(cell, arm, stations, box, policy, need, args)
 
+        if args.picker == "auto" and args.fallback == "vision" and args.observe_camera == "cam1":
+            print(
+                "WARNING: --observe-camera cam1 counts pieces from the wrist camera and does not produce "
+                "table-frame piece coordinates; Vision-IK fallback requires --observe-camera cam2."
+            )
+
         stop = threading.Event()
         log = EventLog(run_dir)
         try:
@@ -1426,15 +1546,41 @@ def main(argv=None) -> int:
                 inspector = NullInspector()
 
             scenes = None  # None: KittingRun's own bookkeeping (nominal boxes + tally)
-            if not args.sim and (args.vision == "camera" or (args.vision == "auto" and HOMOGRAPHY_FILE.exists())):
-                from scene_perception import CameraScene, PixelToTable  # noqa: PLC0415
+            bin_detector = None
+            if not args.sim and args.vision != "none":
+                from scene_perception import CameraScene, WristCameraScene  # noqa: PLC0415
 
-                scenes = CameraScene(cell, stations, PixelToTable.load())
+                p2t, p2t_source = _load_overhead_p2t(cell, args.homography_from_layout)
+                cam2_scene = CameraScene(cell, stations, p2t) if p2t is not None else None
+                if args.detect_bins:
+                    if cam2_scene is None:
+                        sys.exit(
+                            "--detect-bins requires config/overhead_homography.json "
+                            "(run scripts/calibrate_overhead.py, or pass --homography-from-layout)."
+                        )
+                    bin_detector = cam2_scene.detect_bins
+                    print(f"STARTUP BIN DETECTION: enabled via cam2 ({p2t_source}).")
+                if args.observe_camera == "cam1":
+                    scenes = WristCameraScene(cell, stations)
+                elif cam2_scene is not None:
+                    scenes = cam2_scene
+                elif args.vision == "camera":
+                    sys.exit(
+                        "--vision camera with --observe-camera cam2 requires config/overhead_homography.json "
+                        "(or --homography-from-layout)."
+                    )
+                else:
+                    print("NO VISION: using nominal box positions and our own piece tally (dry run only).")
             elif not args.sim:
                 print("NO VISION: using nominal box positions and our own piece tally (dry run only).")
 
-            cfg = RunConfig(time_limit_s=args.time_limit, require_inspect_pose=args.execute)
-            run = KittingRun(arm, picker, inspector, need, cfg, log, stop, scenes=scenes)
+            cfg = RunConfig(
+                time_limit_s=args.time_limit,
+                require_inspect_pose=args.execute,
+                detect_bins_at_start=args.detect_bins and not args.sim,
+                observe_at_hover=(args.observe_camera == "cam1") and not args.sim,
+            )
+            run = KittingRun(arm, picker, inspector, need, cfg, log, stop, scenes=scenes, bin_detector=bin_detector)
             result = run.run()
         finally:
             log.close()

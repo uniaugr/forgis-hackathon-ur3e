@@ -82,6 +82,42 @@ class PixelToTable:
     def load(cls, path: Path = HOMOGRAPHY_FILE) -> "PixelToTable":
         return cls(np.array(json.loads(Path(path).read_text())["H"]))
 
+    @classmethod
+    def from_cam_overhead(
+        cls,
+        layout_path: Path = REPO / "config" / "sim_layout.json",
+        z_plane: float = 0.07,
+        dataset_crop: bool = False,
+    ) -> "PixelToTable":
+        """Bootstrap homography from calibrated cam_overhead extrinsics/intrinsics in sim_layout.json.
+
+        Valid for one horizontal plane `z_plane` (m). Use `scripts/calibrate_overhead.py` for ~2 mm accuracy.
+        """
+        cam = json.loads(Path(layout_path).read_text())["cam_overhead"]
+        pos = np.array(cam["pos"], dtype=float)
+        tgt = np.array(cam["target"], dtype=float)
+        fwd = tgt - pos
+        fwd /= float(np.linalg.norm(fwd))
+        right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+        right /= float(np.linalg.norm(right))
+        down = np.cross(fwd, right)
+        down /= float(np.linalg.norm(down))
+        if down[0] < 0:
+            down, right = -down, -right
+        ap_w = float(cam["horizontal_aperture"])
+        if dataset_crop:
+            fx = float(cam["focal_length"]) / ap_w
+            fy = fx * (float(cam["width"]) / float(cam["height"]))
+        else:
+            fx = float(cam.get("full_sensor_focal_length", cam["focal_length"])) / ap_w
+            fy = fx
+        K = np.array([[fx, 0.0, 0.5], [0.0, fy, 0.5], [0.0, 0.0, 1.0]])
+        R = np.vstack([right, down, fwd])
+        t = -R @ pos
+        M = K @ np.column_stack([R[:, 0], R[:, 1], R[:, 2] * float(z_plane) + t])
+        H = np.linalg.inv(M)
+        return cls(H / H[2, 2])
+
 
 # ----------------------------------------------------------------------------- vision config
 @dataclass
@@ -232,6 +268,157 @@ def locate_pieces(img_bgr, crate_rect, p2t: PixelToTable, cfg: VisionConfig) -> 
     return tuple(targets)
 
 
+def _workspace_mask(shape, p2t: PixelToTable, workspace_xy) -> np.ndarray:
+    import cv2
+
+    h, w = shape[:2]
+    if workspace_xy is None:
+        return np.full((h, w), 255, np.uint8)
+    (x0, y0), (x1, y1) = workspace_xy
+    corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    pts = np.array([[p2t.to_norm_px(x, y)[0] * w, p2t.to_norm_px(x, y)[1] * h] for x, y in corners], dtype=np.int32)
+    mask = np.zeros((h, w), np.uint8)
+    cv2.fillConvexPoly(mask, pts, 255)
+    return mask
+
+
+def detect_bins_global(
+    img_bgr: np.ndarray,
+    p2t: PixelToTable,
+    cfg: VisionConfig | None = None,
+    workspace_xy: tuple[tuple[float, float], tuple[float, float]] | None = None,
+    nominal_stations=None,
+) -> Scene:
+    """Discover all three bin centres globally inside the workspace (no hardcoded bin-position prior needed).
+
+    1. Masks to `workspace_xy` (projected via `p2t`) so off-table clutter (chairs, floor) is ignored.
+    2. Finds the grey source crate validated by physical size and aspect ratio.
+    3. Masks out the grey crate, then finds the green kit bin and blue reject bin outside it.
+    """
+    import cv2
+
+    cfg = cfg or VisionConfig()
+    h, w = img_bgr.shape[:2]
+    notes: list[str] = []
+    ws_mask = _workspace_mask(img_bgr.shape, p2t, workspace_xy)
+    # Approximate px/m near the workspace centre (or nominal source_xy)
+    ref_xy = (
+        tuple(nominal_stations.source_xy)
+        if nominal_stations is not None
+        else (
+            (0.5 * (workspace_xy[0][0] + workspace_xy[1][0]), 0.5 * (workspace_xy[0][1] + workspace_xy[1][1]))
+            if workspace_xy is not None
+            else (0.30, -0.25)
+        )
+    )
+    px = lambda xy: np.array(p2t.to_norm_px(*xy)) * (w, h)  # noqa: E731
+    c0 = px(ref_xy)
+    one_m_px = float(np.linalg.norm(px((ref_xy[0] + 0.1, ref_xy[1])) - c0)) * 10.0
+
+    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    grey_mask = cv2.bitwise_and(_clean(_range(hsv, cfg.grey), 5), ws_mask)
+    found_crate = _largest_hull_rect(grey_mask, 0.02 * grey_mask.size)
+    crate_ok = found_crate is not None
+    crate_rect = None
+    if found_crate is not None:
+        crate_rect = found_crate[0]
+        long_px, short_px = max(crate_rect[1]), min(crate_rect[1])
+        expect_long = cfg.crate_outer_m[0] * one_m_px
+        ratio_ok = 1.15 <= long_px / max(short_px, 1.0) <= 1.65
+        size_ok = 0.7 * expect_long <= long_px <= 1.3 * expect_long
+        if not (ratio_ok and size_ok):
+            crate_ok = False
+            notes.append(
+                f"grey blob {long_px:.0f}x{short_px:.0f}px does not look like the crate "
+                f"(expected long side ~{expect_long:.0f}px): arm in view?"
+            )
+    else:
+        notes.append("source crate not found")
+
+    outside_crate = ws_mask.copy()
+    if crate_ok and crate_rect is not None:
+        # Exclude the crate + 10% border so blue blocks inside the crate cannot be mistaken for the reject bin.
+        expanded = (crate_rect[0], (crate_rect[1][0] * 1.10, crate_rect[1][1] * 1.10), crate_rect[2])
+        cv2.fillPoly(outside_crate, [np.intp(cv2.boxPoints(expanded))], 0)
+
+    out: dict[str, tuple[float, float]] = {}
+    if crate_ok and crate_rect is not None:
+        out["source"] = p2t.to_xy(crate_rect[0][0] / w, crate_rect[0][1] / h)
+        counts = count_pieces(img_bgr, crate_rect, cfg)
+        pieces = locate_pieces(img_bgr, crate_rect, p2t, cfg)
+    else:
+        out["source"] = tuple(nominal_stations.source_xy) if nominal_stations is not None else ref_xy
+        counts = Counter()
+        pieces = ()
+
+    for name, rng, fallback_xy in (
+        ("kit", cfg.green, tuple(nominal_stations.kit_xy) if nominal_stations is not None else (0.155, -0.34)),
+        ("reject", cfg.blue_box, tuple(nominal_stations.reject_xy) if nominal_stations is not None else (0.162, -0.145)),
+    ):
+        bmask = cv2.bitwise_and(_clean(_range(hsv, rng), 5), outside_crate)
+        f = _largest_hull_rect(bmask, 0.001 * bmask.size)
+        if f is None:
+            notes.append(f"{name} box not found")
+            out[name] = fallback_xy
+        else:
+            out[name] = p2t.to_xy(float(f[0][0][0]) / w, float(f[0][0][1]) / h)
+
+    return Scene(out["source"], out["kit"], out["reject"], counts, notes, crate_ok and not notes, pieces=pieces)
+
+
+def count_pieces_wrist(img_bgr: np.ndarray, cfg: VisionConfig | None = None) -> tuple[Counter, bool, list[str]]:
+    """Count pieces per colour in the grey crate from the wrist camera (`cam1`) while hovering over the crate centre."""
+    import cv2
+
+    cfg = cfg or VisionConfig()
+    h, w = img_bgr.shape[:2]
+    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
+    # Crate floor is neutral medium grey (S <= 22, 120 <= V <= 205), darker than the white table.
+    floor = _clean(cv2.inRange(hsv, np.array([0, 0, 120]), np.array([179, 22, 205])), 9)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(floor)
+    if n < 2:
+        return Counter(), False, ["crate floor not visible in wrist camera"]
+    i = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+    if st[i, cv2.CC_STAT_AREA] < 0.05 * h * w:
+        return Counter(), False, ["crate floor area too small in wrist camera"]
+    pts = cv2.findNonZero((lab == i).astype(np.uint8) * 255)
+    hull = cv2.convexHull(pts)
+    hull_area = float(cv2.contourArea(hull))
+    if hull_area < 0.10 * h * w:
+        return Counter(), False, ["crate hull too small in wrist camera"]
+
+    roi = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(roi, [hull], 255)
+    k = max(5, int(0.06 * min(h, w)))
+    roi = cv2.erode(roi, np.ones((k, k), np.uint8))
+
+    # Exclude dark gripper fingers touching the top border of cam1.
+    dark = (hsv[:, :, 2] < 75).astype(np.uint8) * 255
+    dn, dlab, dst, _ = cv2.connectedComponentsWithStats(dark)
+    for j in range(1, dn):
+        if dst[j, cv2.CC_STAT_TOP] <= 20:
+            finger = cv2.dilate((dlab == j).astype(np.uint8) * 255, np.ones((19, 19), np.uint8))
+            roi = cv2.bitwise_and(roi, cv2.bitwise_not(finger))
+
+    px_per_m = math.sqrt(hull_area / 0.085)
+    masks = {
+        "blue": _range(hsv, cfg.blue),
+        "beige": cv2.inRange(hsv, np.array([8, 22, 125]), np.array([32, 110, 235])),
+        "black": cv2.inRange(hsv, np.array([0, 0, 0]), np.array([179, 85, 72])),
+    }
+    counts: Counter = Counter()
+    min_px = 0.001 * roi.size
+    for color, m in masks.items():
+        m = _clean(cv2.bitwise_and(m, roi), 5)
+        cn, _, cst, _ = cv2.connectedComponentsWithStats(m)
+        one_px = cfg.piece_area_m2[color] * px_per_m**2
+        for c_idx in range(1, cn):
+            area = cst[c_idx, cv2.CC_STAT_AREA]
+            if area >= max(min_px, 0.35 * one_px):
+                counts[color] += max(1, int(round(area / one_px)))
+    return counts, True, []
+
+
 # ----------------------------------------------------------------------------- scenes
 @dataclass
 class Scene:
@@ -271,6 +458,10 @@ class CameraScene:
 
     def observe(self) -> Scene:
         return self.observe_image(self.grab())
+
+    def detect_bins(self, workspace_xy=None) -> Scene:
+        """Global startup discovery of all three bins inside `workspace_xy`."""
+        return detect_bins_global(self.grab(), self.p2t, self.cfg, workspace_xy=workspace_xy, nominal_stations=self.st)
 
     def observe_image(self, img) -> Scene:
         import cv2
@@ -317,6 +508,30 @@ class CameraScene:
         else:
             out["source"] = tuple(self.st.source_xy)
         return Scene(out["source"], out["kit"], out["reject"], counts, notes, reliable and not notes, pieces=pieces)
+
+
+class WristCameraScene:
+    """Count pieces from the wrist camera (`cam1`) while hovering over the grey box centre.
+
+    Box centres come from `stations` (either measured in config/stations.json or discovered once at startup
+    by `detect_bins_global` on `cam2`).
+    """
+
+    def __init__(self, cell, stations, cfg: VisionConfig | None = None, camera: str = "cam1") -> None:
+        self.cell, self.st, self.cfg, self.camera = cell, stations, cfg or VisionConfig(), camera
+
+    def grab(self) -> np.ndarray:
+        import cv2
+
+        arr = np.asarray(self.cell.image_array(self.camera))
+        return arr if arr.ndim == 3 else cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+
+    def observe(self) -> Scene:
+        return self.observe_image(self.grab())
+
+    def observe_image(self, img) -> Scene:
+        counts, reliable, notes = count_pieces_wrist(img, self.cfg)
+        return Scene(tuple(self.st.source_xy), tuple(self.st.kit_xy), tuple(self.st.reject_xy), counts, notes, reliable)
 
 
 # ----------------------------------------------------------------------------- CLI: look at a saved frame

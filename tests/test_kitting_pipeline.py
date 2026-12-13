@@ -951,3 +951,105 @@ def test_fallback_picker_never_swallows_safety_or_cell_faults(exc):
     picker = kp.FallbackPicker(arm, FaultVLA(), SpyFallback())
     res = kp.KittingRun(arm, picker, kp.NullInspector(), {"blue": 1}).run()
     assert not res.success and not fb_called
+
+
+def test_pixel_to_table_from_cam_overhead():
+    for dataset_crop in (False, True):
+        p2t = sp.PixelToTable.from_cam_overhead(dataset_crop=dataset_crop)
+        st = kp.Stations()
+        for xy in (st.source_xy, st.kit_xy, st.reject_xy):
+            u, v = p2t.to_norm_px(*xy)
+            assert 0.05 < u < 0.95 and 0.05 < v < 0.95
+            assert np.allclose(p2t.to_xy(u, v), xy, atol=1e-6)
+
+
+def test_detect_bins_global_finds_moved_bins_and_ignores_off_table_clutter():
+    pytest.importorskip("cv2")
+    img = _synthetic_overhead()
+    # Blue reject bin inside the workspace
+    img[600:700, 550:650] = (200, 60, 10)
+    # Huge blue chair outside workspace (larger than the real reject bin!)
+    img[760:940, 20:260] = (200, 60, 10)
+    k = 1 / 1.085
+    to_xy = lambda u, v: (0.36 - (v - 0.4635) * k, -0.245 + (u - 0.5208) * k)  # noqa: E731
+    corners = [(0.1, 0.1), (0.9, 0.1), (0.9, 0.9), (0.1, 0.9)]
+    p2t = sp.PixelToTable.from_pairs(corners, [to_xy(*c) for c in corners])
+    # Workspace box covers the table + 3 bins, excluding the chair at bottom-left (v > 0.78)
+    ws_xy = ((0.06, -0.65), (0.65, 0.15))
+    cfg = sp.VisionConfig()
+    px_per_m = 400 / 0.384
+    cfg.piece_area_m2 = {"blue": 38 * 30 / px_per_m**2, "black": 0.0012, "beige": 38 * 30 / px_per_m**2}
+    # Pass deliberately wrong nominal stations to prove global search does not depend on them
+    wrong_st = kp.Stations(source_xy=(0.20, -0.10), kit_xy=(0.45, -0.45), reject_xy=(0.45, -0.05))
+    scene = sp.detect_bins_global(img, p2t, cfg=cfg, workspace_xy=ws_xy, nominal_stations=wrong_st)
+    assert scene.reliable, scene.notes
+    assert np.allclose(scene.source_xy, to_xy(500 / 960, 445 / 960), atol=0.01)
+    assert np.allclose(scene.kit_xy, to_xy(170 / 960, 380 / 960), atol=0.01)
+    assert np.allclose(scene.reject_xy, to_xy(600 / 960, 650 / 960), atol=0.01)
+    assert scene.counts["blue"] == 3 and scene.counts["beige"] == 1
+
+
+def test_startup_bin_detection_updates_stations_and_supports_wrist_observe():
+    st, cell, arm = make()
+    discovered_src = (st.source_xy[0] - 0.025, st.source_xy[1] + 0.02)
+    discovered_kit = (st.kit_xy[0] + 0.02, st.kit_xy[1] + 0.02)
+    discovered_rej = (st.reject_xy[0] + 0.015, st.reject_xy[1] - 0.015)
+
+    detect_calls = []
+
+    def fake_detect_bins(ws_xy):
+        detect_calls.append(ws_xy)
+        return sp.Scene(discovered_src, discovered_kit, discovered_rej, C(blue=3, black=1), [], True)
+
+    class StubWristScenes:
+        def __init__(self, stations):
+            self.st = stations
+            self.obs_xy = []
+
+        def observe(self):
+            self.obs_xy.append(tuple(arm.tcp_xyz()[:2]))
+            return sp.Scene(tuple(self.st.source_xy), tuple(self.st.kit_xy), tuple(self.st.reject_xy),
+                            C(blue=2, black=1), [], True)
+
+    wrist = StubWristScenes(st)
+    cfg = kp.RunConfig(detect_bins_at_start=True, observe_at_hover=True)
+    res = kp.KittingRun(
+        arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1, "black": 1},
+        cfg=cfg, scenes=wrist, bin_detector=fake_detect_bins,
+    ).run()
+    assert res.success, res.reason
+    assert len(detect_calls) == 1
+    assert np.allclose(st.source_xy, discovered_src)
+    assert np.allclose(st.kit_xy, discovered_kit)
+    assert np.allclose(st.reject_xy, discovered_rej)
+    # Every per-cycle observe happened while hovering over the discovered source crate centre
+    assert len(wrist.obs_xy) == 2
+    for xy in wrist.obs_xy:
+        assert np.allclose(xy, discovered_src, atol=0.01)
+
+
+def test_startup_bin_detection_rejects_unreliable_or_unreachable_bins():
+    st, cell, arm = make()
+    cfg = kp.RunConfig(detect_bins_at_start=True)
+    res_unrel = kp.KittingRun(
+        arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1},
+        cfg=cfg, bin_detector=lambda ws: sp.Scene(st.source_xy, st.kit_xy, st.reject_xy, C(), ["arm in view?"], False),
+    ).run()
+    assert not res_unrel.success and "unreliable" in res_unrel.reason
+
+    res_oob = kp.KittingRun(
+        arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1},
+        cfg=cfg, bin_detector=lambda ws: sp.Scene((1.5, 1.5), st.kit_xy, st.reject_xy, C(blue=3), [], True),
+    ).run()
+    assert not res_oob.success and "preflight" in res_oob.reason
+
+
+def test_count_pieces_wrist_on_real_cam1_frame():
+    cv2 = pytest.importorskip("cv2")
+    frame_path = kp.REPO / "runs" / "live-pick-20261213-055638" / "before_cam1.jpg"
+    if not frame_path.exists():
+        pytest.skip("captured real cam1 frame not present locally")
+    img = cv2.imread(str(frame_path))
+    counts, reliable, notes = sp.count_pieces_wrist(img)
+    assert reliable, notes
+    assert counts["blue"] >= 4 and counts["beige"] == 2 and counts["black"] >= 3
