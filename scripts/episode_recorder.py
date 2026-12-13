@@ -37,6 +37,7 @@ class EpisodeRecorder:
         outcome = None
         completed = False
         try:
+            print(f"Episode task: {task}")
             print(f"Recording episode {episode_id}.")
             yield episode_id
             if select_outcome is not None:

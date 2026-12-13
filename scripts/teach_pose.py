@@ -8,6 +8,51 @@ import sys
 from cell_api import Cell, CellError, NoAnswer, Unreachable
 
 
+def read_key() -> str:
+    """Read one terminal key without requiring Enter."""
+    if os.name == "nt":
+        import msvcrt
+
+        key = msvcrt.getwch()
+        if key in ("\x00", "\xe0"):
+            msvcrt.getwch()  # Consume the scan code for a special key.
+            return ""
+        return key
+
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    settings = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd, termios.TCSANOW)
+        key = os.read(fd, 1)
+        if not key:
+            raise EOFError
+        return key.decode("latin-1")
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, settings)
+
+
+def guide_arm(cell: Cell) -> None:
+    print("Guide the arm by hand. Tap C to toggle the gripper or Enter to hold and capture the pose.", flush=True)
+    open_next = None
+    while True:
+        key = read_key()
+        if key in ("\r", "\n"):
+            return
+        if key in ("\x03", "\x04", "\x1a"):
+            raise EOFError
+        if key.lower() != "c":
+            continue
+        if open_next is None:
+            gripper = cell.gripper_state()
+            # A closed gripper can have a nonzero width when it holds a part.
+            open_next = gripper["grip_detected"] or gripper["width"] <= 0.001
+        print(cell.gripper_open() if open_next else cell.gripper_close(), flush=True)
+        open_next = not open_next
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default=os.environ.get("CELL_HOST", "192.168.252.40"))
@@ -32,10 +77,11 @@ def main() -> int:
     try:
         try:
             print(cell.freedrive(True))
-            input("Guide the arm to the desired pose, then press Enter to hold and capture it. ")
         except CellError as exc:
             release = isinstance(exc, NoAnswer) and not isinstance(exc, Unreachable)
             raise
+        else:
+            guide_arm(cell)
         finally:
             if release:
                 try:

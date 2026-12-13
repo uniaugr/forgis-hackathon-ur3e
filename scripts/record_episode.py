@@ -43,6 +43,7 @@ def select_grasp_name() -> str:
 
 def select_grasp_outcome() -> str:
     print("Check the straight-line path back to Grasp Home before submitting the outcome.")
+    print("After saving, the arm will return to Grasp Home and open the gripper there.")
     while True:
         outcome = input("Grasp outcome [0=fail, 1=success]: ").strip()
         if outcome == "1":
@@ -62,6 +63,7 @@ def record_jogging(cell: Cell, recorder: EpisodeRecorder, name: str) -> None:
     if recorder.status()["recorder"].get("recording"):
         raise CellError("An episode is already recording. End it before starting a grasp.")
     move_to_grasp_home(cell)
+    print(f"Gripper open at Grasp Home: {cell.gripper_open()}")
 
     with recorder.recording(name, select_outcome=select_grasp_outcome):
         stop_jogging = True
@@ -79,6 +81,7 @@ def record_jogging(cell: Cell, recorder: EpisodeRecorder, name: str) -> None:
                 except CellError as exc:
                     raise CellError(f"Could not confirm jogging stopped: {exc}") from exc
     move_to_grasp_home(cell)
+    print(f"Gripper open at Grasp Home: {cell.gripper_open()}")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -52,6 +52,7 @@ uv run python scripts/record_episode.py jog
 ```
 
 At the prompt, enter `1` for `blue`, `2` for `black`, or `3` for `brown`.
+The selected color is saved as the episode task.
 The script verifies Grasp Home before recording. Wait for the message that
 jogging is enabled, then drive with the controller. Press **Enter** on the
 laptop to stop jogging, check that the return path is clear, and enter

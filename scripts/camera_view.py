@@ -113,6 +113,9 @@ class Feed(threading.Thread):
                 img = self.cell.image_array(self.name)
                 if img is None:
                     raise CellError(f"{self.name}: failed to decode JPEG frame")
+                if self.name == "cam1":
+                    # The wrist camera is mounted upside down.
+                    img = cv2.rotate(img, cv2.ROTATE_180)
                 now = time.monotonic()
                 dt = max(now - last, 1e-3)
                 last = now

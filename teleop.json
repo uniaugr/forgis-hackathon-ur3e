@@ -1,0 +1,13 @@
+{
+  "host": "192.168.252.40",
+  "port": "/dev/ttyACM0",
+  "leader_id": "black",
+  "rate_hz": 50,
+  "lookahead_s": 0.06,
+  "max_speed_rad_s": 0.3,
+  "sign_scale": {"shoulder_pan": -1.0, "shoulder_lift": -1.0, "elbow_flex": -1.0, "wrist_flex": -1.0, "wrist_roll": -1.0},
+  "gripper": {"close_above": 0.6, "open_below": 0.4, "invert": true},
+  "singularity_margin": {"elbow_deg": 15, "shoulder_m": 0.1},
+  "floor_z_m": 0.0065,
+  "leader_offset": {}
+}
