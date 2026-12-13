@@ -447,8 +447,8 @@ class VisionIKPicker:
         self._scene = scene
 
     def _effective_grasp_z(self) -> float:
-        z = 0.002 if self.grasp_z is None else float(self.grasp_z)
-        return max(z, self.arm.lim.min_tool_z + 0.001)
+        z = 0.0015 if self.grasp_z is None else float(self.grasp_z)
+        return max(z, self.arm.lim.min_tool_z)
 
     def _failed_near(self, color: str, xy: tuple[float, float]) -> bool:
         return any(
@@ -465,23 +465,21 @@ class VisionIKPicker:
 
     @staticmethod
     def _fingers_clear(target, yaw: float, all_pieces, source_xy, nominal_xy=None) -> tuple[bool, bool, float]:
-        """Check whether the full open gripper finger housings (±62 mm along tool +Y, ±15 mm along tool +X)
-        stay conservatively inside the grey crate walls and clear of neighboring pieces (any colour)."""
+        """Check whether the open gripper finger tips (±54 mm along tool +Y, ±12 mm along tool +X)
+        stay inside the grey crate walls and clear of neighboring pieces (any colour)."""
         ux, uy = math.sin(yaw), -math.cos(yaw)
         vx, vy = math.cos(yaw), math.sin(yaw)
-        outer_span, side_pad = 0.062, 0.015
-        corners = (
+        outer_span, side_pad = 0.054, 0.012
+        corners = tuple(
             (target.xy[0] + s1 * outer_span * ux + s2 * side_pad * vx,
              target.xy[1] + s1 * outer_span * uy + s2 * side_pad * vy)
             for s1 in (1.0, -1.0)
             for s2 in (1.0, -1.0)
         )
-        corners = tuple(corners)
-        # Crate inner floor half-extents are ~0.115 m (X) x 0.165 m (Y); enforce >=15-20 mm extra wall buffer.
-        centres = [source_xy] if nominal_xy is None else [source_xy, nominal_xy]
+        # Crate inner floor half-extents are ~0.115 m (X) x 0.165 m (Y); keep ~7-10 mm buffer inside walls.
+        cx, cy = source_xy
         wall_margin = min(
-            min(0.100 - abs(fx - cx), 0.145 - abs(fy - cy))
-            for cx, cy in centres
+            min(0.108 - abs(fx - cx), 0.155 - abs(fy - cy))
             for fx, fy in corners
         )
         wall_clear = wall_margin >= 0.0
@@ -494,7 +492,7 @@ class VisionIKPicker:
         for other in all_pieces:
             if other is target:
                 continue
-            if any(math.hypot(other.xy[0] - fx, other.xy[1] - fy) < 0.046 for fx, fy in pads):
+            if any(math.hypot(other.xy[0] - fx, other.xy[1] - fy) < 0.038 for fx, fy in pads):
                 neighbor_clear = False
                 break
         return neighbor_clear, wall_clear, wall_margin
@@ -535,10 +533,9 @@ class VisionIKPicker:
                 if self.reject_blocked and not both_clear:
                     continue
                 rank = (
-                    not both_clear,
                     not wall_clear,
-                    not neighbor_clear,
                     failed,
+                    not neighbor_clear,
                     in_edge_zone,
                     is_wide,
                     -round(wall_margin, 3),
@@ -1323,7 +1320,7 @@ class VisionScrambler:
         self,
         arm: Arm,
         log: EventLog,
-        contact_z: float = 0.002,
+        contact_z: float = 0.0015,
         approach_z: float = 0.080,
         stroke_m: float = 0.07,
         speed: float = 0.04,
@@ -1366,7 +1363,7 @@ class VisionScrambler:
         arm, st = self.arm, self.arm.st
         centre = np.asarray(scene.source_xy, dtype=float)
         centres = (tuple(centre), tuple(st.source_xy))
-        contact_z = max(self.contact_z, arm.lim.min_tool_z + 0.001)
+        contact_z = max(self.contact_z, arm.lim.min_tool_z)
         approach_z = max(self.approach_z, contact_z + 0.03)
         hover = (*centre, st.hover_z)
         cur_yaw = ik.tool_yaw(arm.tcp_T()) if arm.is_tool_down() else st.yaw
@@ -1479,7 +1476,8 @@ class VisionScrambler:
                     fz_now = VisionIKPicker._wrench_fz(self.arm.cell)
                     if fz_now is not None and (fz_now - fz0) > self.soft_contact_n:
                         self.log.event("scramble_soft_contact", color=color, z_mm=round(z_step * 1000, 1), delta_fz_n=round(fz_now - fz0, 1))
-                        aborted_contact = True
+                        # Touched the top of the block — stop descending further and drag horizontally at this height!
+                        drag_z = max(float(self.arm.tcp_xyz()[2]), contact_z)
                         break
             if not aborted_contact:
                 drag_goal = (*end_xy, drag_z)
