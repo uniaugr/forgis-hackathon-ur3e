@@ -57,33 +57,54 @@ def select_grasp_outcome() -> str:
         print("Enter 0 or 1.")
 
 
-def record_jogging(cell: Cell, recorder: EpisodeRecorder, name: str) -> None:
+def native_jog(cell: Cell) -> None:
+    stop_jogging = True
+    try:
+        try:
+            print(cell.jog_start())
+        except CellError as exc:
+            stop_jogging = isinstance(exc, NoAnswer) and not isinstance(exc, Unreachable)
+            raise
+        input("Jogging is enabled. Press Enter on this laptop to finish the grasp. ")
+    finally:
+        if stop_jogging:
+            try:
+                print(cell.jog_stop())
+            except CellError as exc:
+                raise CellError(f"Could not confirm jogging stopped: {exc}") from exc
+
+
+def record_jogging(cell: Cell, recorder: EpisodeRecorder, name: str, *,
+                   custom_connection: tuple[str, str] | None = None) -> None:
     jog = cell.jog_status()
     if jog.get("on"):
         raise CellError("Jogging is already active. End that session before starting a recorded one.")
-    if not jog.get("device"):
+    if custom_connection is None and not jog.get("device"):
         raise CellError("No supported controller detected on the cell computer.")
 
     if recorder.status()["recorder"].get("recording"):
         raise CellError("An episode is already recording. End it before starting a grasp.")
+    if custom_connection is not None:
+        try:
+            from scripts.gamepad_teleop import open_pad, teleop
+        except ModuleNotFoundError as exc:
+            if exc.name != "pygame":
+                raise
+            raise CellError("Custom controls need pygame. Use venv/bin/python scripts/record_episode.py jog --custom") from exc
+        if "servo" not in cell.capabilities()["commands"]:
+            raise CellError("Custom controls require servo support.")
+        pad = open_pad()
+
     move_to_grasp_home(cell)
     print(f"Gripper open at Grasp Home: {cell.gripper_open()}")
 
-    with recorder.recording(name, select_outcome=select_grasp_outcome):
-        stop_jogging = True
-        try:
-            try:
-                print(cell.jog_start())
-            except CellError as exc:
-                stop_jogging = isinstance(exc, NoAnswer) and not isinstance(exc, Unreachable)
-                raise
-            input("Jogging is enabled. Press Enter on this laptop to finish the grasp. ")
-        finally:
-            if stop_jogging:
-                try:
-                    print(cell.jog_stop())
-                except CellError as exc:
-                    raise CellError(f"Could not confirm jogging stopped: {exc}") from exc
+    session = recorder.recording(name, select_outcome=select_grasp_outcome)
+    if custom_connection is not None:
+        teleop(pad, *custom_connection, recording=session)
+    else:
+        with session:
+            native_jog(cell)
+
     move_to_grasp_home(cell)
     print(f"Gripper open at Grasp Home: {cell.gripper_open()}")
 
@@ -96,7 +117,9 @@ def main(argv: list[str] | None = None) -> int:
     gamepad = commands.add_parser("gamepad", help="Record one gamepad session and queue it for upload")
     gamepad.add_argument("task", type=episode_task, help="Language instruction for the demonstration")
 
-    commands.add_parser("jog", help="Record a grasp using built-in jogging and return to Grasp Home")
+    jog = commands.add_parser("jog", help="Record a grasp and return to Grasp Home")
+    jog.add_argument("--custom", action="store_true",
+                     help="Use the laptop gamepad with simultaneous XYZ controls instead of cell jogging")
 
     start = commands.add_parser("start", help="Start capturing both cameras and robot sensors")
     start.add_argument("task", type=episode_task, help="Language instruction for the demonstration")
@@ -125,7 +148,8 @@ def main(argv: list[str] | None = None) -> int:
 
             teleop(open_pad(), args.host, token, recording=recorder.recording(args.task))
         elif args.command == "jog":
-            record_jogging(cell, recorder, select_grasp_name())
+            connection = (args.host, token) if args.custom else None
+            record_jogging(cell, recorder, select_grasp_name(), custom_connection=connection)
         elif args.command == "start":
             print(recorder.start(args.task))
         elif args.command == "stop":
