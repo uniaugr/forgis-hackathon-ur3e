@@ -508,8 +508,9 @@ def detect_bins_global(
 
     outside_crate = ws_mask.copy()
     if crate_ok and crate_rect is not None:
-        # Exclude the crate + 10% border so blue blocks inside the crate cannot be mistaken for the reject bin.
-        expanded = (crate_rect[0], (crate_rect[1][0] * 1.10, crate_rect[1][1] * 1.10), crate_rect[2])
+        # Exclude the crate interior (+1% border) so blue blocks inside the crate aren't mistaken for the reject bin,
+        # without masking adjacent kit/reject bins touching the outer grey crate wall.
+        expanded = (crate_rect[0], (crate_rect[1][0] * 1.01, crate_rect[1][1] * 1.01), crate_rect[2])
         cv2.fillPoly(outside_crate, [np.intp(cv2.boxPoints(expanded))], 0)
 
     out: dict[str, tuple[float, float]] = {}
