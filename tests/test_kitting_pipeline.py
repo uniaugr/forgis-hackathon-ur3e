@@ -1071,3 +1071,114 @@ def test_calibrated_overhead_homography_roundtrip_and_multiplane():
     # Pure 3x3 homography matches pinhole projection closely at z=0.030
     H030 = p2t.homography_at_z(0.030)
     assert np.allclose(H030, p2t.H, atol=1e-9)
+
+
+def test_droid_frame_map_roundtrip():
+    import droid_frame_const as dfc
+
+    dmap = dfc.frame_map()
+    T = ik.tool_down_T((0.36, -0.245, 0.16), dfc.YAW_HOME)
+    eef = dmap.to_droid(T)
+    assert eef.shape == (9,)
+    p, R = dmap.from_droid(eef)
+    assert np.allclose(p, T[:3, 3], atol=1e-9)
+    assert np.allclose(R, T[:3, :3], atol=1e-9)
+
+
+def test_droid_groot_picker_descends_gates_close_debounces_and_lifts():
+    import droid_frame_const as dfc
+    import ur_kinematics as uk
+
+    st, cell, arm = make(crate=False)
+    arm.offset = dfc.tool_offset()
+    arm.go((*st.source_xy, st.hover_z), "hover", yaw=dfc.YAW_HOME)
+    dmap = dfc.frame_map()
+    target_xy = st.source_xy
+    R_down = dfc.tool_down_R(dfc.YAW_HOME)
+
+    class FakeDroidPolicy:
+        def __init__(self):
+            self.calls = 0
+
+        def get_action(self, obs):
+            self.calls += 1
+            assert obs["language"]["annotation.language.language_instruction"] == [["pick up the blue terminal block"]]
+            assert obs["state"]["eef_9d"].shape == (1, 1, 9)
+            assert obs["state"]["joint_position"].shape == (1, 1, 7)
+            p_now, _ = dmap.from_droid(obs["state"]["eef_9d"][0, 0])
+            # Always steer toward (target_xy, z=0.025) and ask to close early (z-gate must hold it until low!)
+            zs = np.linspace(p_now[2], 0.025, 40)
+            eefs = []
+            for z in zs:
+                T = np.eye(4)
+                T[:3, :3] = R_down
+                T[:3, 3] = [target_xy[0], target_xy[1], float(z)]
+                eefs.append(dmap.to_droid(T))
+            return {
+                "eef_9d": np.asarray(eefs, dtype=np.float32)[None],
+                "gripper_position": np.full((1, 40, 1), 0.65, dtype=np.float32),
+            }, {}
+
+    def stub_obs(c, q, grip, task, dm, off, hist, at):
+        T_now = uk.tcp(q, off)
+        return {
+            "state": {
+                "eef_9d": dm.to_droid(T_now).astype(np.float32)[None, None],
+                "gripper_position": np.array([[[grip]]], dtype=np.float32),
+                "joint_position": np.zeros((1, 1, 7), dtype=np.float32),
+            },
+            "language": {"annotation.language.language_instruction": [[task]]},
+        }
+
+    step_events = []
+    picker = kp.DroidGrootPicker(
+        arm,
+        FakeDroidPolicy(),
+        execution_horizon=8,
+        max_steps=400,
+        max_step_deg=5.0,
+        close_threshold=0.40,
+        close_z_gate=0.035,
+        sleep=lambda s: None,
+        helpers=FakeHelpers,
+        obs_builder=stub_obs,
+        on_step=lambda **d: step_events.append(d),
+    )
+    res = picker.pick("blue")
+    assert res.ok, res.reason
+    assert cell.holding
+    assert not cell.servo_on
+    # Early high turns must have been z-gated before closing near z <= 0.039 m
+    assert any(ev["veto"] and "gated" in ev["veto"] for ev in step_events)
+    assert arm.tcp_xyz()[2] >= 0.055
+
+
+def test_droid_groot_picker_falls_back_to_vision_ik_on_miss_and_outage():
+    st, cell, arm = make()
+
+    class OutagePolicy:
+        def get_action(self, obs):
+            raise RuntimeError("ZMQ timeout on groot-h100x2:5577")
+
+    def stub_obs(c, q, grip, task, dm, off, hist, at):
+        return {}
+
+    droid = kp.DroidGrootPicker(arm, OutagePolicy(), helpers=FakeHelpers, obs_builder=stub_obs, sleep=lambda s: None)
+    pieces = (
+        sp.PieceTarget("blue", (st.source_xy[0] - 0.01, st.source_xy[1] + 0.01), 0.0, 1000.0, 1),
+        sp.PieceTarget("black", (st.source_xy[0] - 0.015, st.source_xy[1] + 0.005), 0.3, 1000.0, 1),
+    )
+    scenes = StubScenes(st, pieces=pieces)
+    fallbacks = []
+    picker = kp.FallbackPicker(
+        arm,
+        droid,
+        kp.VisionIKPicker(arm),
+        sticky_after=1,
+        primary_name="groot-droid",
+        on_fallback=lambda **d: fallbacks.append(d),
+    )
+    res = kp.KittingRun(arm, picker, kp.NullInspector(), {"blue": 1, "black": 1}, scenes=scenes).run()
+    assert res.success, res.reason
+    assert res.kit == {"blue": 1, "black": 1}
+    assert len(fallbacks) == 1 and fallbacks[0]["primary"] == "groot-droid" and fallbacks[0]["sticky"]

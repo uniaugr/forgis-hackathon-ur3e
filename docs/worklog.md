@@ -2,6 +2,12 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
+## 2026-12-13 — Integrate `droid_mix_3k` DROID VLA picker with Vision-IK fallback (joseph/pipeline-shell)
+- Vendored `scripts/droid_adapter.py` and `scripts/droid_frame_const.py` verbatim from `cell/droid_grasp/` and added `DroidGrootPicker` + `build_droid_obs()` in `scripts/kitting_pipeline.py` (`--vla-mode droid`, now default on `127.0.0.1:5577`; `--vla-mode native` keeps `new_embodiment` joint-space support).
+- Preserved `FallbackPicker` → `VisionIKPicker` as the default (`--picker auto`) so misses, IK failures, or server outages cleanly recover to hover and fall back to Vision-IK while fatal `SafetyError`/`CellError`/`RunInterrupted` still propagate.
+- Updated `scripts/run_groot_tunnel.sh` defaults to `groot-h100x2:5577` and wired live read-only DROID probing into `--check-only`.
+- Verified: 136 offline tests pass; live read-only `--check-only` against `UR3_1` + `groot-h100x2:5577` succeeded (`fk_err=3.38 mm`, `obs=0.83 s`, `policy=1.32 s`, `eef_shape=[1, 40, 9]`, `dp_step0=1.5 mm`), leaving only the Jetson `j5` gateway limit as a blocker.
+
 ## 2026-12-13 — Calibrated `cam2` hand-eye homography + distortion & multi-plane ray intersection (joseph/pipeline-shell)
 - Saved teammate's ChArUco hand-eye calibration (`0.27 px` train RMS, `1.7–4.2 mm` val) to `config/cam2_calibration.json` and generated `config/overhead_homography.json` via `PixelToTable.from_camera_calibration()`.
 - Upgraded `PixelToTable` in `scripts/scene_perception.py` to support OpenCV undistortion (`cv2.undistortPoints` / `cv2.projectPoints`), exact per-height ray-plane intersection (`z=0.030 m` pieces, `0.069 m` crate, `0.095 m` kit/reject bins, `0.0 m` workspace mask), and automatic `2240×1680` vs `2840×2840` framing while staying drop-in compatible with plain `H`.

@@ -44,7 +44,7 @@ import re
 import sys
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -728,6 +728,314 @@ class GrootPicker:
         return PickResult(held, "" if held else "gripper closed on nothing", step)
 
 
+def _solve_dls_ik(q_init, offset, p, R, low, high, max_iters: int = 40):
+    """Warm-started damped least-squares IK inside [low, high] (matching droid_grasp_test.py)."""
+    q = np.clip(np.asarray(q_init, dtype=np.float64), low, high)
+    for _ in range(max_iters):
+        T = kin.tcp(q, offset)
+        dp = p - T[:3, 3]
+        drot = kin.rotvec(R @ T[:3, :3].T)
+        if float(np.linalg.norm(dp)) < 5e-4 and float(np.linalg.norm(drot)) < 5e-3:
+            break
+        dq, _ = kin.dls_step(q, offset, 0.6 * np.concatenate([dp, drot]), damping=0.04)
+        q = np.clip(q + np.clip(dq, -0.25, 0.25), low, high)
+    T = kin.tcp(q, offset)
+    return q, float(np.linalg.norm(p - T[:3, 3])), float(np.linalg.norm(kin.rotvec(R @ T[:3, :3].T)))
+
+
+def _droid_tilt_deg(R: np.ndarray, R_ref: np.ndarray) -> float:
+    return math.degrees(math.acos(float(np.clip(R[:, 2] @ R_ref[:, 2], -1.0, 1.0))))
+
+
+def _droid_yaw_between(R: np.ndarray, R_ref: np.ndarray) -> float:
+    M = R @ R_ref.T
+    return math.atan2(float(M[1, 0]), float(M[0, 0]))
+
+
+def build_droid_obs(cell, q: np.ndarray, g_now: float, task: str, dmap, offset, hist: deque,
+                    at: float, helpers=None, img_size: tuple[int, int] = (320, 240),
+                    history_s: float = 1.0) -> dict:
+    """Capture cam2/cam1 in parallel, maintain 1 s frame history, and build DROID embodiment observation."""
+    import concurrent.futures as cf
+    import cv2
+    from droid_adapter import FRANKA_READY_Q  # noqa: PLC0415
+
+    if helpers is None:
+        import groot_policy_client as helpers  # noqa: PLC0415
+
+    with cf.ThreadPoolExecutor(max_workers=2) as pool:
+        f_ov = pool.submit(cell.image_array, helpers.CAM_OVERHEAD)
+        f_wr = pool.submit(cell.image_array, helpers.CAM_WRIST)
+        raw_ov, raw_wr = f_ov.result(), f_wr.result()
+
+    # format_camera_frame returns 640x480 RGB (4:3 centred crop matching training as_recorded).
+    ov_rgb = helpers.format_camera_frame(raw_ov, helpers.CAM_OVERHEAD)
+    wr_rgb = helpers.format_camera_frame(raw_wr, helpers.CAM_WRIST)
+    ov = cv2.resize(ov_rgb, img_size, interpolation=cv2.INTER_AREA)
+    wr = cv2.resize(wr_rgb, img_size, interpolation=cv2.INTER_AREA)
+    hist.append((at, ov, wr))
+    prev = hist[0]
+    for entry in hist:
+        if at - entry[0] >= history_s - 0.05:
+            prev = entry
+    T_now = kin.tcp(np.asarray(q, dtype=np.float64), offset)
+    return {
+        "video": {
+            "exterior_image_1_left": np.stack([prev[1], ov])[None],
+            "wrist_image_left": np.stack([prev[2], wr])[None],
+        },
+        "state": {
+            "eef_9d": dmap.to_droid(T_now).astype(np.float32)[None, None],
+            "gripper_position": np.array([[[float(g_now)]]], dtype=np.float32),
+            "joint_position": FRANKA_READY_Q.astype(np.float32)[None, None],
+        },
+        "language": {"annotation.language.language_instruction": [[task]]},
+    }
+
+
+class DroidGrootPicker:
+    """Closed-loop pick with the DROID-embodiment GR00T fine-tune (droid_mix_3k, checkpoint-3000).
+
+    Uses `droid_frame_const.frame_map()` (UR3 <-> DROID eef_9d), 320x240 RGB 1 s frame history,
+    warm-started DLS IK inside workspace/joint/tilt/yaw/step limits, 2-turn close debounce + z-gate,
+    and a verified straight-line post-close lift. On miss or inference timeout, returns PickResult(False)
+    so FallbackPicker can cleanly recover and delegate to VisionIKPicker.
+    """
+
+    PROMPT = "pick up the {color} terminal block"
+
+    def __init__(
+        self,
+        arm: Arm,
+        policy,
+        hz: float = 15.0,
+        execution_horizon: int = 8,
+        max_steps: int = 450,
+        lift_margin_m: float = 0.03,
+        close_threshold: float = 0.40,
+        close_z_gate: float = 0.035,
+        grip_lookahead: int = 7,
+        z_floor: float = 0.004,
+        xy_box: float = 0.16,
+        z_up: float = 0.04,
+        max_delta_deg: float = 55.0,
+        max_delta_wrist_deg: float = 75.0,
+        max_step_deg: float = 2.0,
+        max_tilt_deg: float = 12.0,
+        max_yaw_deg: float = 60.0,
+        hold_tail_s: float = 2.0,
+        pick_timeout_s: float | None = 45.0,
+        miss_width_m: float = 0.004,
+        sleep=time.sleep,
+        clock=time.monotonic,
+        helpers=None,
+        obs_builder=None,
+        on_step=None,
+    ) -> None:
+        if (execution_horizon <= 0 or max_steps <= 0 or not math.isfinite(hz) or hz <= 0
+                or not 0 < lift_margin_m < math.inf or not 0 < close_threshold <= 1.0
+                or not math.isfinite(hold_tail_s) or hold_tail_s < 0
+                or (pick_timeout_s is not None and (not math.isfinite(pick_timeout_s) or pick_timeout_s <= 0))):
+            raise ValueError("invalid droid servo timing")
+        import droid_frame_const as dfc  # noqa: PLC0415
+
+        self.arm, self.policy, self.hz, self.K = arm, policy, hz, execution_horizon
+        self.max_steps, self.lift_margin = max_steps, lift_margin_m
+        self.close_threshold, self.close_z_gate = close_threshold, close_z_gate
+        self.grip_lookahead, self.z_floor, self.xy_box, self.z_up = grip_lookahead, z_floor, xy_box, z_up
+        self.max_delta_deg, self.max_delta_wrist_deg = max_delta_deg, max_delta_wrist_deg
+        self.max_step_deg, self.max_tilt_deg, self.max_yaw_deg = max_step_deg, max_tilt_deg, max_yaw_deg
+        self.hold_tail_s, self.pick_timeout_s, self.miss_width_m = hold_tail_s, pick_timeout_s, miss_width_m
+        self.sleep, self.clock = sleep, clock
+        self.h = helpers
+        self.obs_builder = obs_builder
+        self.on_step = on_step
+        self.dmap = dfc.frame_map()
+        self.offset = dfc.tool_offset()
+
+    def _helpers(self):
+        if self.h is None:
+            import groot_policy_client as h  # noqa: PLC0415
+
+            self.h = h
+        return self.h
+
+    def _with_hold(self, times: list[float], pts: list[list[float]]) -> tuple[list[float], list[list[float]]]:
+        if self.hold_tail_s <= 0 or not times:
+            return times, pts
+        t_end = min(2.9, times[-1] + self.hold_tail_s)
+        if t_end <= times[-1] + 1e-3:
+            return times, pts
+        return [*times, t_end], [*pts, pts[-1]]
+
+    def _limit_pose(self, p: np.ndarray, R: np.ndarray, p_lo, p_hi, R_hold) -> tuple[np.ndarray, np.ndarray, list[str]]:
+        flags: list[str] = []
+        p2 = np.clip(p, p_lo, p_hi)
+        if not np.allclose(p2, p):
+            flags.append("box")
+        dyaw = _droid_yaw_between(R, R_hold)
+        dyaw_c = float(np.clip(dyaw, -math.radians(self.max_yaw_deg), math.radians(self.max_yaw_deg)))
+        if _droid_tilt_deg(R, R_hold) > self.max_tilt_deg or dyaw_c != dyaw:
+            flags.append("rot")
+            R = kin.Rz(dyaw_c) @ R_hold
+        return p2, R, flags
+
+    def pick(self, color: str) -> PickResult:
+        h, arm, cell = self._helpers(), self.arm, self.arm.cell
+        follow_limit = float(getattr(h, "MAX_FOLLOW_ERR", 0.09)) * 2.0
+        dt, task = 1.0 / self.hz, self.PROMPT.format(color=color)
+        arm.gripper_open()
+        arm.require_grip(False)
+
+        q0 = arm.q()
+        T_hold = kin.tcp(q0, self.offset)
+        p0, R_hold = T_hold[:3, 3], T_hold[:3, :3].copy()
+        p_lo = np.array([p0[0] - self.xy_box, p0[1] - self.xy_box, self.z_floor], dtype=np.float64)
+        p_hi = np.array([p0[0] + self.xy_box, p0[1] + self.xy_box, p0[2] + self.z_up], dtype=np.float64)
+        if arm.lim.box_min is not None and arm.lim.box_max is not None:
+            p_lo = np.maximum(p_lo, arm.lim.box_min)
+            p_hi = np.minimum(p_hi, arm.lim.box_max)
+            p_lo[2] = max(p_lo[2], self.z_floor)
+        d = np.full(6, math.radians(self.max_delta_deg))
+        d[5] = math.radians(self.max_delta_wrist_deg)
+        q_lo = np.maximum(q0 - d, arm.jmin + 0.02)
+        q_hi = np.minimum(q0 + d, arm.jmax - 0.02)
+        step_cap = math.radians(self.max_step_deg)
+
+        hist: deque = deque(maxlen=64)
+        t_start = self.clock()
+        step, close_votes, closed_at_z = 0, 0, None
+        xy_at_close: np.ndarray | None = None
+        servo_on, timed_out = False, False
+        ik_fail_reason: str | None = None
+        try:
+            while step < self.max_steps:
+                arm.guard()
+                if self.pick_timeout_s is not None and self.clock() - t_start >= self.pick_timeout_s:
+                    timed_out = True
+                    break
+                st = cell.state()
+                if st.get("mode") != "ready":
+                    raise SafetyError(f"robot mode {st.get('mode')!r} during pick")
+                q = np.array(st["position"], dtype=float)
+                T_now = kin.tcp(q, self.offset)
+                z_now = float(T_now[2, 3])
+                if np.any(T_now[:3, 3] < p_lo - 0.015) or np.any(T_now[:3, 3] > p_hi + 0.015):
+                    return PickResult(False, "droid tool drifted outside pick box", step)
+                grip = h.gripper_01(cell)
+                at = self.clock()
+                if self.obs_builder is not None:
+                    obs = self.obs_builder(cell, q, grip, task, self.dmap, self.offset, hist, at)
+                else:
+                    obs = build_droid_obs(cell, q, grip, task, self.dmap, self.offset, hist, at, helpers=h)
+                t_call = self.clock()
+                action, _ = self.policy.get_action(obs)
+                lat_s = self.clock() - t_call
+                arm.guard()
+                eef = np.asarray(action.get("eef_9d"), float)
+                grips = np.asarray(action.get("gripper_position"), float)
+                n = min(self.K, self.max_steps - step)
+                if (eef.ndim != 3 or eef.shape[0] < 1 or eef.shape[1] < n or eef.shape[2] != 9
+                        or grips.ndim != 3 or grips.shape[0] < 1 or grips.shape[1] < n or grips.shape[2] != 1
+                        or not np.isfinite(eef).all() or not np.isfinite(grips).all()):
+                    raise SafetyError("invalid droid policy action")
+
+                eef_seq, grip_seq = eef[0], grips[0, :, 0]
+                g_plan = float(grip_seq[min(self.grip_lookahead, len(grip_seq) - 1)])
+                veto = None
+                should_close = False
+                if g_plan >= self.close_threshold:
+                    if z_now <= self.z_floor + self.close_z_gate:
+                        close_votes += 1
+                    else:
+                        close_votes = 0
+                        veto = f"close gated at z={z_now * 1000:.0f}mm"
+                else:
+                    close_votes = 0
+                if close_votes >= 2:
+                    should_close = True
+
+                q_k, pts, flags_all, ik_bad = q.copy(), [], set(), 0
+                for k in range(n):
+                    p_t, R_t = self.dmap.from_droid(eef_seq[k])
+                    p_t, R_t, flags = self._limit_pose(p_t, R_t, p_lo, p_hi, R_hold)
+                    flags_all.update(flags)
+                    q_new, e_pos, _ = _solve_dls_ik(q_k, self.offset, p_t, R_t, q_lo, q_hi)
+                    ik_bad += int(e_pos > 0.01)
+                    q_k = q_k + np.clip(q_new - q_k, -step_cap, step_cap)
+                    pts.append(q_k.tolist())
+                if ik_bad > n // 2:
+                    ik_fail_reason = f"droid IK failed for {ik_bad}/{n} targets"
+                    break
+
+                times = [(k + 1) * dt for k in range(n)]
+                arm.check_path(pts, "droid policy path")
+                arm.guard()
+                if not servo_on:
+                    cell.servo_start()
+                    servo_on = True
+                arm.guard()
+                exec_dt = times[-1]
+                s_times, s_pts = self._with_hold(times, pts)
+                cell.servo(s_times, s_pts)
+                self.sleep(exec_dt)
+                arm.guard()
+                st_after = cell.state()
+                if st_after.get("mode") != "ready":
+                    raise SafetyError(f"robot mode {st_after.get('mode')!r} after droid servo batch")
+                q_after = np.array(st_after["position"], dtype=float)
+                if float(np.max(np.abs(q_after - np.asarray(pts[-1], float)))) > follow_limit:
+                    raise SafetyError("arm did not follow the droid policy's servo trajectory")
+                if self.on_step is not None:
+                    self.on_step(
+                        step=step, n=n, lat_s=round(lat_s, 3), grip_in=round(grip, 3),
+                        g_plan=round(g_plan, 3), tcp_z=round(float(arm.tcp_xyz()[2]), 4),
+                        limits=sorted(flags_all), veto=veto,
+                    )
+                step += n
+                if should_close:
+                    cell.servo([2.9], [pts[-1]])
+                    arm.gripper_close()
+                    closed_at_z = float(arm.tcp_xyz()[2])
+                    xy_at_close = arm.tcp_xyz()[:2].copy()
+                    break
+        except BaseException:
+            if servo_on:
+                try:
+                    cell.servo_stop()
+                except Exception:
+                    pass
+                servo_on = False
+            raise
+        finally:
+            if servo_on:
+                cell.servo_stop()
+
+        if ik_fail_reason is not None:
+            return PickResult(False, ik_fail_reason, step)
+        if closed_at_z is None:
+            return PickResult(False, "pick timeout" if timed_out else "droid policy never closed the gripper", step)
+
+        gs = cell.gripper_state()
+        width = gs.get("width")
+        held = bool(gs.get("grip_detected")) and (width is None or not math.isfinite(width) or width >= self.miss_width_m)
+        if not held:
+            return PickResult(False, "gripper closed on nothing", step)
+
+        # Verified straight-up lift with orientation held (outside servo watchdog).
+        lift_z = min(max(closed_at_z + self.lift_margin + 0.02, arm.st.hover_z), float(p_hi[2]))
+        if lift_z < closed_at_z + self.lift_margin:
+            lift_z = closed_at_z + self.lift_margin
+        assert xy_at_close is not None
+        arm.line_to((float(xy_at_close[0]), float(xy_at_close[1]), lift_z), yaw=ik.tool_yaw(arm.tcp_T()), what="droid pick: lift")
+        gs_after = cell.gripper_state()
+        width_after = gs_after.get("width")
+        still_held = bool(gs_after.get("grip_detected")) and (
+            width_after is None or not math.isfinite(width_after) or width_after >= self.miss_width_m
+        )
+        return PickResult(still_held, "droid pick lifted" if still_held else "piece slipped during lift", step)
+
+
 class NullInspector:
     """No defect check: every block is what was asked for and good. Only for dry runs / tests."""
 
@@ -1289,33 +1597,76 @@ def run_check_only(cell, arm: Arm, stations: Stations, box, policy, need: dict[s
 
     if policy is not None:
         first_color = next(iter(need))
-        task = GrootPicker.PROMPT.format(color=first_color)
-        t0 = time.monotonic()
-        obs = gpc.build_obs(cell, q, gpc.gripper_01(cell), task)
-        t_obs = time.monotonic() - t0
-        t1 = time.monotonic()
-        act, _ = policy.get_action(obs)
-        t_pol = time.monotonic() - t1
-        arm_act = np.asarray(act["arm"], float)
-        gr_act = np.asarray(act["gripper"], float)
-        d0 = float(np.max(np.abs(arm_act[0, 0] - q)))
-        report["vla"] = {
-            "server": args.groot_server,
-            "task": task,
-            "obs_s": round(t_obs, 3),
-            "policy_s": round(t_pol, 3),
-            "arm_shape": list(arm_act.shape),
-            "gripper_shape": list(gr_act.shape),
-            "first_jump_deg": round(math.degrees(d0), 2),
-            "gripper_range": [round(float(gr_act.min()), 3), round(float(gr_act.max()), 3)],
-        }
-        if not (np.isfinite(arm_act).all() and np.isfinite(gr_act).all()):
-            report["blockers"].append("VLA returned non-finite actions")
-        if d0 > gpc.MAX_FIRST_STEP_RAD:
-            report["blockers"].append(
-                f"VLA first action is {math.degrees(d0):.1f} deg from current arm pose "
-                f"(limit {math.degrees(gpc.MAX_FIRST_STEP_RAD):.0f} deg; move to hover pose first)"
-            )
+        if args.vla_mode == "droid":
+            import droid_frame_const as dfc  # noqa: PLC0415
+
+            dmap = dfc.frame_map()
+            d_off = dfc.tool_offset()
+            T_fk = kin.tcp(q, d_off)
+            T_cell = kin.pose_to_T(st["tcp_pose"])
+            fk_err_mm = float(np.linalg.norm(T_cell[:3, 3] - T_fk[:3, 3]) * 1000.0)
+            fk_rot_deg = math.degrees(float(np.linalg.norm(kin.rotvec(T_cell[:3, :3] @ T_fk[:3, :3].T))))
+            task = DroidGrootPicker.PROMPT.format(color=first_color)
+            hist: deque = deque(maxlen=4)
+            t0 = time.monotonic()
+            obs = build_droid_obs(cell, q, gpc.gripper_01(cell), task, dmap, d_off, hist, t0, helpers=gpc)
+            t_obs = time.monotonic() - t0
+            t1 = time.monotonic()
+            act, _ = policy.get_action(obs)
+            t_pol = time.monotonic() - t1
+            eef_act = np.asarray(act["eef_9d"], float)
+            gr_act = np.asarray(act["gripper_position"], float)
+            p0_m, _ = dmap.from_droid(eef_act[0, 0])
+            p15_m, _ = dmap.from_droid(eef_act[0, min(15, eef_act.shape[1] - 1)])
+            report["vla"] = {
+                "mode": "droid",
+                "server": args.groot_server,
+                "task": task,
+                "fk_err_mm": round(fk_err_mm, 2),
+                "fk_rot_deg": round(fk_rot_deg, 2),
+                "obs_s": round(t_obs, 3),
+                "policy_s": round(t_pol, 3),
+                "eef_shape": list(eef_act.shape),
+                "gripper_shape": list(gr_act.shape),
+                "dp_step0_m": np.round(p0_m - T_fk[:3, 3], 4).tolist(),
+                "dp_1s_m": np.round(p15_m - T_fk[:3, 3], 3).tolist(),
+                "gripper_range": [round(float(gr_act.min()), 3), round(float(gr_act.max()), 3)],
+            }
+            if not (np.isfinite(eef_act).all() and np.isfinite(gr_act).all()):
+                report["blockers"].append("DROID VLA returned non-finite actions")
+            if fk_err_mm > 5.0 or fk_rot_deg > 2.0:
+                report["blockers"].append(
+                    f"DROID training FK mismatch ({fk_err_mm:.1f} mm, {fk_rot_deg:.1f} deg vs cell tcp_pose)"
+                )
+        else:
+            task = GrootPicker.PROMPT.format(color=first_color)
+            t0 = time.monotonic()
+            obs = gpc.build_obs(cell, q, gpc.gripper_01(cell), task)
+            t_obs = time.monotonic() - t0
+            t1 = time.monotonic()
+            act, _ = policy.get_action(obs)
+            t_pol = time.monotonic() - t1
+            arm_act = np.asarray(act["arm"], float)
+            gr_act = np.asarray(act["gripper"], float)
+            d0 = float(np.max(np.abs(arm_act[0, 0] - q)))
+            report["vla"] = {
+                "mode": "native",
+                "server": args.groot_server,
+                "task": task,
+                "obs_s": round(t_obs, 3),
+                "policy_s": round(t_pol, 3),
+                "arm_shape": list(arm_act.shape),
+                "gripper_shape": list(gr_act.shape),
+                "first_jump_deg": round(math.degrees(d0), 2),
+                "gripper_range": [round(float(gr_act.min()), 3), round(float(gr_act.max()), 3)],
+            }
+            if not (np.isfinite(arm_act).all() and np.isfinite(gr_act).all()):
+                report["blockers"].append("VLA returned non-finite actions")
+            if d0 > gpc.MAX_FIRST_STEP_RAD:
+                report["blockers"].append(
+                    f"VLA first action is {math.degrees(d0):.1f} deg from current arm pose "
+                    f"(limit {math.degrees(gpc.MAX_FIRST_STEP_RAD):.0f} deg; move to hover pose first)"
+                )
 
     problems = arm.preflight()
     report["preflight_problems"] = problems
@@ -1370,6 +1721,8 @@ def main(argv=None) -> int:
                     help="read-only check of live cell, cameras, GR00T server, preflight and configs; moves nothing")
     ap.add_argument("--picker", choices=("auto", "groot", "vision", "scripted"), default="auto",
                     help="pick policy: auto (GR00T VLA with Vision-IK fallback), groot (VLA only), vision (Vision-IK only), or scripted (sim/dry run)")
+    ap.add_argument("--vla-mode", choices=("droid", "native"), default="droid",
+                    help="GR00T VLA embodiment protocol: droid (droid_mix_3k eef_9d on port 5577, default) or native (new_embodiment joint targets on port 5558/5562)")
     ap.add_argument("--fallback", choices=("none", "vision"), default=None,
                     help="fallback picker if GR00T fails (default: vision for --picker auto, none for --picker groot)")
     ap.add_argument("--vla-fallback-after", type=int, default=2,
@@ -1378,19 +1731,25 @@ def main(argv=None) -> int:
                     help="grasp height in base frame (m) for Vision-IK fallback (default: source_floor_z + 0.018)")
     ap.add_argument("--inspector", choices=("atlas", "http", "none"), default="atlas")
     ap.add_argument("--atlas-root", type=Path, default=REPO / "captures" / "defect-baselines")
-    ap.add_argument("--groot-server", default=os.environ.get("GROOT_SERVER", "127.0.0.1:5558"),
-                    help="GR00T server host:port (env GROOT_SERVER, default 127.0.0.1:5558)")
+    ap.add_argument("--groot-server", default=None,
+                    help="GR00T server host:port (env GROOT_SERVER; default 127.0.0.1:5577 for --vla-mode droid, 127.0.0.1:5558 for native)")
     ap.add_argument("--groot-timeout", type=float, default=15.0, help="GR00T request timeout (s)")
     ap.add_argument("--execution-horizon", type=int, default=8, help="steps executed per GR00T action chunk")
     ap.add_argument("--max-pick-steps", type=int, default=900, help="max 15 Hz policy steps per pick attempt")
-    ap.add_argument("--close-threshold", type=float, default=0.30,
-                    help="gripper 0..1 command above which GrootPicker closes (default 0.30)")
+    ap.add_argument("--close-threshold", type=float, default=None,
+                    help="gripper 0..1 command above which VLA closes (default 0.40 for droid, 0.30 for native)")
     ap.add_argument("--inspector-url", default="http://127.0.0.1:8090")
     ap.add_argument("--host", default=os.environ.get("CELL_HOST", "192.168.252.40"))
     ap.add_argument("--box", type=float, nargs=6, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"))
     ap.add_argument("--time-limit", type=float, default=600.0)
     ap.add_argument("--run-dir", default=None, help="default runs/<timestamp>")
     args = ap.parse_args(argv)
+    if args.groot_server is None:
+        args.groot_server = os.environ.get("GROOT_SERVER") or (
+            "127.0.0.1:5577" if args.vla_mode == "droid" else "127.0.0.1:5558"
+        )
+    if args.close_threshold is None:
+        args.close_threshold = 0.40 if args.vla_mode == "droid" else 0.30
     if args.fallback is None:
         args.fallback = "vision" if args.picker == "auto" else "none"
     if args.vla_fallback_after < 0:
@@ -1487,9 +1846,10 @@ def main(argv=None) -> int:
                     policy.close()
                     policy = None
                 else:
+                    ssh_hint = "groot-h100x2" if args.vla_mode == "droid" else "groot-inference"
                     sys.exit(
                         f"GR00T server at {args.groot_server} did not answer{detail}: "
-                        f"check SSH tunnel (ssh -F ~/.brev/ssh_config -N -L {port}:127.0.0.1:{port} groot-inference) "
+                        f"check SSH tunnel (ssh -F ~/.brev/ssh_config -N -L {port}:127.0.0.1:{port} {ssh_hint}) "
                         f"and GROOT_API_TOKEN"
                     )
         if args.check_only:
@@ -1512,8 +1872,10 @@ def main(argv=None) -> int:
             if args.picker == "vision":
                 picker: PickPolicy = vision_picker
             elif wants_groot:
-                groot_picker = (
-                    GrootPicker(
+                if policy is None:
+                    vla_picker = None
+                elif args.vla_mode == "droid":
+                    vla_picker = DroidGrootPicker(
                         arm,
                         policy,
                         execution_horizon=args.execution_horizon,
@@ -1521,20 +1883,27 @@ def main(argv=None) -> int:
                         close_threshold=args.close_threshold,
                         on_step=lambda **d: log.event("vla_step", **d),
                     )
-                    if policy is not None
-                    else None
-                )
+                else:
+                    vla_picker = GrootPicker(
+                        arm,
+                        policy,
+                        execution_horizon=args.execution_horizon,
+                        max_steps=args.max_pick_steps,
+                        close_threshold=args.close_threshold,
+                        on_step=lambda **d: log.event("vla_step", **d),
+                    )
                 if args.fallback == "vision":
                     picker = FallbackPicker(
                         arm,
-                        groot_picker,
+                        vla_picker,
                         vision_picker,
                         sticky_after=args.vla_fallback_after,
+                        primary_name=f"groot-{args.vla_mode}",
                         on_fallback=lambda **d: log.event("picker_fallback", **d),
                     )
                 else:
-                    assert groot_picker is not None
-                    picker = groot_picker
+                    assert vla_picker is not None
+                    picker = vla_picker
             else:
                 picker = ScriptedPicker(arm)
             if args.inspector == "atlas":

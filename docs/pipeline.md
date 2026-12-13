@@ -81,18 +81,18 @@ and detailed scores are saved in the run's `inspection/` folder. The older HTTP 
 
 ## Run
 ```bash
-bash scripts/run_groot_tunnel.sh 5558                                                        # terminal 1: tunnel to groot-inference
-export GROOT_API_TOKEN="$(ssh -F ~/.brev/ssh_config groot-inference cat ~/.groot_server_token)"
+bash scripts/run_groot_tunnel.sh                                                             # terminal 1: tunnel to groot-h100x2:5577 (droid_mix_3k)
+export GROOT_API_TOKEN="$(ssh -F ~/.brev/ssh_config groot-h100x2 'cat ~/.groot_server_token')"
 uv run python scripts/kitting_pipeline.py --sim --instruction "3 blue, 1 black, 1 beige"     # pure simulation, no network
-uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beige" --detect-bins --homography-from-layout --check-only  # live read-only preflight + perception + VLA probe
+uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beige" --detect-bins --check-only  # live read-only preflight + perception + VLA probe
 uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beige"           # DRY RUN, live reads only
 uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beige" --detect-bins --execute  # moves the arm
 ```
-`--groot-server` defaults to `$GROOT_SERVER` or `127.0.0.1:5558` (the live `groot-inference` port), and `.env` is auto-loaded when present. `GrootPicker` uses a 2.0 s stationary servo hold tail (capped at 2.9 s) plus a fresh 2.9 s hold before `gripper_close()`, a 0.30 gripper close threshold (real `ur3_strict` blocks close to 0.36..0.79), and a 900-step / 90 s pick budget.
+`--vla-mode` defaults to `droid` (`DroidGrootPicker`, `droid_mix_3k/checkpoint-3000` on `127.0.0.1:5577`, `oxe_droid_relative_eef_relative_joint`, prompt `"pick up the {color} terminal block"`, `320×240` 1 s 2-frame history, warm-started DLS IK inside workspace/joint/tilt/yaw/step caps, 2-turn close debounce + z-gate, and verified straight-up lift). Pass `--vla-mode native --groot-server 127.0.0.1:5562` for `new_embodiment` joint-space servers (`GrootPicker`). `.env` is auto-loaded when present.
 - `PickPolicy`:
-  - `GrootPicker` (`--picker groot`): closed-loop GR00T VLA policy.
+  - `DroidGrootPicker` (`--vla-mode droid`, default) / `GrootPicker` (`--vla-mode native`): closed-loop GR00T VLA policy.
   - `VisionIKPicker` (`--picker vision`): classical overhead colour-segmentation + oriented narrow-axis grasp + IK-verified straight-line descend/close/lift fallback, using `scene_perception.locate_pieces()` (`Scene.pieces`). Verifies the full transit → grasp → lift line before moving, prefers isolated pieces near the crate centre, and skips spots that previously missed.
-  - `FallbackPicker` (`--picker auto`, now the default, or `--picker groot --fallback vision`): tries `GrootPicker` first; if the VLA times out, misses, or fails inference (never on robot `SafetyError`/`CellError`/`RunInterrupted`), recovers safely to hover and hands the pick to `VisionIKPicker`. After `--vla-fallback-after` consecutive VLA failures (default `2`; `0` disables sticky switch), stays on `VisionIKPicker` for the rest of the run. If the GR00T server is unreachable at startup in `--picker auto`, starts directly in `VisionIKPicker` mode.
+  - `FallbackPicker` (`--picker auto`, default, or `--picker groot --fallback vision`): tries the active VLA (`DroidGrootPicker` or `GrootPicker`) first; if it times out, misses, fails IK, or loses the server (never on robot `SafetyError`/`CellError`/`RunInterrupted`), recovers safely to hover and hands the pick to `VisionIKPicker`. After `--vla-fallback-after` consecutive VLA failures (default `2`; `0` disables sticky switch), stays on `VisionIKPicker` for the rest of the run. If the GR00T server is unreachable at startup in `--picker auto`, starts directly in `VisionIKPicker` mode.
   - `ScriptedPicker` (`--picker scripted`): open-loop test/sim fallback (refused under `--execute`).
 - `--execute` needs: `config/workspace_box.json`, `config/stations.json` (incl. `inspect_xyz`; measured bin `(x, y)` can be replaced at runtime by `--detect-bins`), `config/overhead_homography.json` (or `--homography-from-layout`),
   `--picker auto|groot|vision`, the atlas or HTTP inspector and someone at the emergency stop. Dry run simulates every motion on a virtual copy of the arm (`scripts/fake_cell.py`, using the live cell's real `capabilities()` joint limits and fitted tool offset).
