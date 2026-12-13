@@ -419,6 +419,8 @@ class VisionIKPicker:
         descent_speed: float = 0.04,
         lift_speed: float = 0.06,
         retry_exclude_radius_m: float = 0.025,
+        reject_blocked: bool = False,
+        soft_contact_n: float = 18.0,
         on_event=None,
     ) -> None:
         self.arm = arm
@@ -426,6 +428,8 @@ class VisionIKPicker:
         self.descent_speed = descent_speed
         self.lift_speed = lift_speed
         self.retry_exclude_radius_m = retry_exclude_radius_m
+        self.reject_blocked = reject_blocked
+        self.soft_contact_n = soft_contact_n
         self.on_event = on_event
         self._scene = None
         self._failed_xy: list[tuple[str, float, float]] = []
@@ -443,6 +447,36 @@ class VisionIKPicker:
             for c, fx, fy in self._failed_xy
         )
 
+    @staticmethod
+    def _wrench_fz(cell) -> float | None:
+        w = cell.state().get("wrench")
+        if w is not None and len(w) >= 3 and math.isfinite(w[2]):
+            return float(w[2])
+        return None
+
+    @staticmethod
+    def _fingers_clear(target, yaw: float, all_pieces, source_xy) -> tuple[bool, bool]:
+        """Check whether the open gripper finger pads (±47 mm along tool +Y = (sin(yaw), -cos(yaw)))
+        avoid hitting any neighbor piece (any colour) or the grey crate walls."""
+        ux, uy = math.sin(yaw), -math.cos(yaw)
+        half_open = 0.047
+        pads = (
+            (target.xy[0] + half_open * ux, target.xy[1] + half_open * uy),
+            (target.xy[0] - half_open * ux, target.xy[1] - half_open * uy),
+        )
+        wall_clear = all(
+            abs(fx - source_xy[0]) <= 0.105 and abs(fy - source_xy[1]) <= 0.155
+            for fx, fy in pads
+        )
+        neighbor_clear = True
+        for other in all_pieces:
+            if other is target:
+                continue
+            if any(math.hypot(other.xy[0] - fx, other.xy[1] - fy) < 0.046 for fx, fy in pads):
+                neighbor_clear = False
+                break
+        return neighbor_clear, wall_clear
+
     def _select_candidate(self, color: str):
         pieces = getattr(self._scene, "pieces", ()) if self._scene is not None else ()
         matching = [p for p in pieces if p.color == color]
@@ -453,58 +487,86 @@ class VisionIKPicker:
         q_now = arm.q()
         cur_yaw = ik.tool_yaw(arm.tcp_T()) if arm.is_tool_down() else st.yaw
         grasp_z = self._effective_grasp_z()
-        # Crate inner half-extents are ~0.12 m (X) x 0.17 m (Y); pieces near walls risk open-finger (±47 mm) rim hits.
-        def _rank(p):
+        # Evaluate both narrow-axis (target.yaw / +pi) and wide-axis (+-pi/2) grasps so open fingers (±47 mm)
+        # can rotate away from neighboring blocks or crate walls instead of landing on top of them.
+        candidates = []
+        for p in matching:
             dx = abs(p.xy[0] - source_xy[0])
             dy = abs(p.xy[1] - source_xy[1])
             in_edge_zone = dx > 0.075 or dy > 0.105
-            return (in_edge_zone, self._failed_near(color, p.xy), math.hypot(dx, dy), p.estimated_count > 1)
+            failed = self._failed_near(color, p.xy)
+            dist = math.hypot(dx, dy)
+            narrow_yaws = sorted(
+                (float(ik.wrap_pi(p.yaw)), float(ik.wrap_pi(p.yaw + math.pi))),
+                key=lambda y: abs(float(ik.wrap_pi(y - cur_yaw))),
+            )
+            wide_yaws = sorted(
+                (float(ik.wrap_pi(p.yaw + math.pi / 2)), float(ik.wrap_pi(p.yaw - math.pi / 2))),
+                key=lambda y: abs(float(ik.wrap_pi(y - cur_yaw))),
+            )
+            yaw_options = [(y, False) for y in narrow_yaws] + [(y, True) for y in wide_yaws] + [(st.yaw, True)]
+            for yaw, is_wide in yaw_options:
+                neighbor_clear, wall_clear = self._fingers_clear(p, yaw, pieces, source_xy)
+                both_clear = neighbor_clear and wall_clear
+                if self.reject_blocked and not both_clear:
+                    continue
+                rank = (
+                    not both_clear,
+                    not wall_clear,
+                    not neighbor_clear,
+                    failed,
+                    is_wide,
+                    in_edge_zone,
+                    dist,
+                    p.estimated_count > 1,
+                    abs(float(ik.wrap_pi(yaw - cur_yaw))),
+                )
+                candidates.append((rank, p, yaw))
 
-        ordered = sorted(matching, key=_rank)
+        candidates.sort(key=lambda item: item[0])
         approach_zs = [st.hover_z]
         low_z = max(st.transfer_min_z + 0.003, 0.150)
         if low_z < st.hover_z - 0.002:
             approach_zs.append(low_z)
         in_crate_z = 0.080
-        for target in ordered:
-            # Prefer aligning jaws across the block's narrow axis (target.yaw / +pi); only fall back to st.yaw if unreachable.
-            aligned_yaws = sorted(
-                (float(ik.wrap_pi(target.yaw)), float(ik.wrap_pi(target.yaw + math.pi))),
-                key=lambda y: abs(float(ik.wrap_pi(y - cur_yaw))),
-            )
-            yaws = [*aligned_yaws, st.yaw]
+        for _, target, yaw in candidates:
             # 1. Try direct high approach (above the crate rim).
             for approach_z in approach_zs:
-                for yaw in yaws:
-                    try:
-                        q_top = ik.solve(ik.tool_down_T((*target.xy, approach_z), yaw), arm.offset, q_now, arm.jmin, arm.jmax)
-                        arm.check_path([q_top], "vision pick: approach")
-                        down_path = ik.plan_line(q_top, ik.tool_down_T((*target.xy, grasp_z), yaw), arm.offset, arm.jmin, arm.jmax)
-                        arm.check_path(down_path, "vision pick: descend")
-                        return target, yaw, grasp_z, approach_z, False
-                    except (ik.IKError, SafetyError):
-                        continue
+                try:
+                    q_top = ik.solve(ik.tool_down_T((*target.xy, approach_z), yaw), arm.offset, q_now, arm.jmin, arm.jmax)
+                    arm.check_path([q_top], "vision pick: approach")
+                    down_path = ik.plan_line(q_top, ik.tool_down_T((*target.xy, grasp_z), yaw), arm.offset, arm.jmin, arm.jmax)
+                    arm.check_path(down_path, "vision pick: descend")
+                    return target, yaw, grasp_z, approach_z, False
+                except (ik.IKError, SafetyError):
+                    continue
             # 2. Far-half crate fallback: descend at crate centre to in_crate_z (0.08 m), then slide inside crate.
             if in_crate_z > grasp_z + 0.02:
-                for yaw in yaws:
-                    try:
-                        q_src_top = ik.solve(ik.tool_down_T((*source_xy, st.hover_z), yaw), arm.offset, q_now, arm.jmin, arm.jmax)
-                        p_enter = ik.plan_line(q_src_top, ik.tool_down_T((*source_xy, in_crate_z), yaw), arm.offset, arm.jmin, arm.jmax)
-                        arm.check_path(p_enter, "vision pick: enter crate")
-                        p_slide = ik.plan_line(p_enter[-1], ik.tool_down_T((*target.xy, in_crate_z), yaw), arm.offset, arm.jmin, arm.jmax)
-                        arm.check_path(p_slide, "vision pick: in-crate slide")
-                        p_down = ik.plan_line(p_slide[-1], ik.tool_down_T((*target.xy, grasp_z), yaw), arm.offset, arm.jmin, arm.jmax)
-                        arm.check_path(p_down, "vision pick: descend")
-                        return target, yaw, grasp_z, in_crate_z, True
-                    except (ik.IKError, SafetyError):
-                        continue
+                try:
+                    q_src_top = ik.solve(ik.tool_down_T((*source_xy, st.hover_z), yaw), arm.offset, q_now, arm.jmin, arm.jmax)
+                    p_enter = ik.plan_line(q_src_top, ik.tool_down_T((*source_xy, in_crate_z), yaw), arm.offset, arm.jmin, arm.jmax)
+                    arm.check_path(p_enter, "vision pick: enter crate")
+                    p_slide = ik.plan_line(p_enter[-1], ik.tool_down_T((*target.xy, in_crate_z), yaw), arm.offset, arm.jmin, arm.jmax)
+                    arm.check_path(p_slide, "vision pick: in-crate slide")
+                    p_down = ik.plan_line(p_slide[-1], ik.tool_down_T((*target.xy, grasp_z), yaw), arm.offset, arm.jmin, arm.jmax)
+                    arm.check_path(p_down, "vision pick: descend")
+                    return target, yaw, grasp_z, in_crate_z, True
+                except (ik.IKError, SafetyError):
+                    continue
         return None
+
+    def _exit_to_safe(self, target_xy, yaw: float, approach_z: float, via_center: bool, source_xy) -> None:
+        arm, st = self.arm, self.arm.st
+        arm.line_to((*target_xy, approach_z), yaw=yaw, what="vision pick: backoff lift", speed=self.lift_speed)
+        if via_center:
+            arm.line_to((*source_xy, approach_z), yaw=yaw, what="vision pick: backoff slide", speed=self.lift_speed)
+            arm.line_to((*source_xy, st.hover_z), yaw=yaw, what="vision pick: backoff exit", speed=self.lift_speed)
 
     def pick(self, color: str) -> PickResult:
         arm, st = self.arm, self.arm.st
         chosen = self._select_candidate(color)
         if chosen is None:
-            return PickResult(False, f"no reachable {color} piece detected for vision-IK pick", 0)
+            return PickResult(False, f"no reachable clear {color} piece detected for vision-IK pick", 0)
         target, yaw, grasp_z, approach_z, via_center = chosen
         source_xy = self._scene.source_xy if self._scene is not None else st.source_xy
         if self.on_event is not None:
@@ -529,19 +591,51 @@ class VisionIKPicker:
             if arm.is_tool_down() and arm.tcp_xyz()[2] < st.transfer_min_z - 0.005:
                 arm.line_to((*arm.tcp_xyz()[:2], st.hover_z), yaw=ik.tool_yaw(arm.tcp_T()), what="vision pick: rise")
             arm.joint_to_pose((*target.xy, approach_z), yaw=yaw, what="vision pick: approach")
-        try:
-            arm.line_to((*target.xy, grasp_z), yaw=yaw, what="vision pick: descend", speed=self.descent_speed)
-        except Exception as exc:
-            # Tolerate gentle crate-floor kiss (e.g. gateway move_l stopped 2 mm from target while arm is still ready).
-            if "stopped" in str(exc) and "from the target" in str(exc):
-                state = arm.cell.state()
-                pos = arm.tcp_xyz()
-                if state.get("mode") == "ready" and float(np.linalg.norm(pos - np.array([*target.xy, grasp_z]))) <= 0.006:
-                    pass
-                else:
-                    raise
-            else:
+
+        # Stepped, wrench-guarded final descent so touching a neighbor piece triggers a graceful backoff
+        # (~18 N) instead of driving into UR's ~100 N PROTECTIVE_STOP.
+        pre_z = min(approach_z, max(grasp_z + 0.020, 0.024))
+        fz0 = self._wrench_fz(arm.cell)
+        if fz0 is not None and pre_z < approach_z - 0.002:
+            arm.line_to((*target.xy, pre_z), yaw=yaw, what="vision pick: pre-descend", speed=self.descent_speed)
+            fz0 = self._wrench_fz(arm.cell)
+            step_zs = [z for z in (0.014, 0.011, 0.008, 0.005) if grasp_z + 0.0005 < z < pre_z] + [grasp_z]
+            step_speed = min(self.descent_speed, 0.025)
+        else:
+            step_zs = [grasp_z]
+            step_speed = self.descent_speed
+
+        for z_step in step_zs:
+            is_final = abs(z_step - grasp_z) <= 1e-4
+            try:
+                arm.line_to((*target.xy, z_step), yaw=yaw, what="vision pick: descend", speed=step_speed)
+            except Exception as exc:
+                if "stopped" in str(exc) and "from the target" in str(exc):
+                    state = arm.cell.state()
+                    pos = arm.tcp_xyz()
+                    if state.get("mode") == "ready":
+                        if is_final and float(np.linalg.norm(pos - np.array([*target.xy, grasp_z]))) <= 0.006:
+                            break
+                        self._failed_xy.append((color, float(target.xy[0]), float(target.xy[1])))
+                        if self.on_event is not None:
+                            self.on_event("vision_soft_contact", color=color, z_mm=round(float(pos[2]) * 1000, 1), why="early stop")
+                        self._exit_to_safe(target.xy, yaw, approach_z, via_center, source_xy)
+                        return PickResult(False, f"soft contact early stop at z={pos[2] * 1000:.0f}mm", 0)
                 raise
+            if fz0 is not None:
+                fz_now = self._wrench_fz(arm.cell)
+                if fz_now is not None and (fz_now - fz0) > self.soft_contact_n:
+                    if not is_final:
+                        self._failed_xy.append((color, float(target.xy[0]), float(target.xy[1])))
+                        if self.on_event is not None:
+                            self.on_event(
+                                "vision_soft_contact",
+                                color=color,
+                                z_mm=round(z_step * 1000, 1),
+                                delta_fz_n=round(fz_now - fz0, 1),
+                            )
+                        self._exit_to_safe(target.xy, yaw, approach_z, via_center, source_xy)
+                        return PickResult(False, f"soft contact ({fz_now - fz0:.0f}N) at z={z_step * 1000:.0f}mm", 0)
         g = arm.gripper_close()
         arm.line_to((*target.xy, approach_z), yaw=yaw, what="vision pick: lift", speed=self.lift_speed)
         if via_center:
@@ -1519,6 +1613,7 @@ class KittingRun:
         try:
             state = cell.state()
             mode = state.get("mode")
+            recovered_from_pstop = False
             if mode == "protective_stop" and self.cfg.recover_protective_stop:
                 self.log.event("reset_recover", from_mode=mode)
                 last_exc: Exception | None = None
@@ -1538,15 +1633,23 @@ class KittingRun:
                     return
                 state = cell.state()
                 mode = state.get("mode")
+                recovered_from_pstop = mode == "ready"
             if mode != "ready":
                 self.log.event("reset_skipped", reason=f"mode={mode!r}")
                 return
             # Lift straight up off contact before any lateral move.
             if arm.is_tool_down() and arm.tcp_xyz()[2] < st.hover_z - 0.01:
+                if recovered_from_pstop:
+                    arm.gripper_open()
                 old_min_z = arm.lim.min_tool_z
                 arm.lim.min_tool_z = min(old_min_z, float(arm.tcp_xyz()[2]) - 0.002)
                 try:
-                    arm.line_to((*arm.tcp_xyz()[:2], st.hover_z), yaw=ik.tool_yaw(arm.tcp_T()), what="reset: lift off contact")
+                    arm.line_to(
+                        (*arm.tcp_xyz()[:2], st.hover_z),
+                        yaw=ik.tool_yaw(arm.tcp_T()),
+                        speed=0.04,
+                        what="reset: lift off contact",
+                    )
                 finally:
                     arm.lim.min_tool_z = old_min_z
             gs = cell.gripper_state()
@@ -2221,6 +2324,8 @@ def main(argv=None) -> int:
                 if (not args.sim and not args.no_scramble and scenes is not None and args.observe_camera == "cam2")
                 else None
             )
+            if scrambler is not None:
+                vision_picker.reject_blocked = True
             run = KittingRun(
                 arm, picker, inspector, need, cfg, log, stop,
                 scenes=scenes, bin_detector=bin_detector, scrambler=scrambler,

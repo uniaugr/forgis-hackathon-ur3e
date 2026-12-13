@@ -1314,3 +1314,55 @@ def test_safe_reset_retries_recover_after_ur_cooldown():
     assert np.allclose(cell.q, HOME, atol=1e-3)
 
 
+def test_vision_picker_rotates_yaw_to_avoid_neighbor_under_open_finger():
+    st, cell, arm = make(grasp_results=[True])
+    # Blue piece at crate centre with narrow-axis yaw = -pi/2 (jaws open along +-X).
+    # Beige neighbor sits +5.2 cm in +X — right under the +X open finger pad (4.7 cm)!
+    sx, sy = st.source_xy
+    blue = sp.PieceTarget("blue", (sx, sy), -float(np.pi) / 2, 1000.0, 1)
+    beige = sp.PieceTarget("beige", (sx + 0.052, sy), 0.0, 1000.0, 1)
+    scene = sp.Scene(st.source_xy, st.kit_xy, st.reject_xy, C(blue=1, beige=1), [], True, (blue, beige))
+    events = []
+    picker = kp.VisionIKPicker(arm, reject_blocked=True, on_event=lambda k, **d: events.append((k, d)))
+    picker.set_scene(scene)
+    arm.go((*st.source_xy, st.hover_z), "hover")
+    res = picker.pick("blue")
+    assert res.ok, res.reason
+    chosen_yaw = float(np.radians(events[0][1]["yaw_deg"]))
+    # Must have rotated ~90 deg away from -pi/2 so open jaws clear the beige neighbor along +-Y.
+    ux, uy = float(np.sin(chosen_yaw)), -float(np.cos(chosen_yaw))
+    for sign in (1.0, -1.0):
+        fx, fy = sx + sign * 0.047 * ux, sy + sign * 0.047 * uy
+        assert float(np.hypot(beige.xy[0] - fx, beige.xy[1] - fy)) >= 0.046
+
+
+def test_vision_picker_backs_off_gracefully_on_soft_wrench_contact():
+    st, cell, arm = make(grasp_results=[True])
+    arm.lim.min_tool_z = 0.001
+    orig_state = cell.state
+
+    def state_with_wrench():
+        s = orig_state()
+        z = float(s["tcp_pose"][2])
+        # Simulate touching an undetected block at z <= 12 mm (+26 N upward force, well below protective_stop).
+        fz = 26.0 if z <= 0.012 else 0.0
+        s["wrench"] = [0.0, 0.0, fz, 0.0, 0.0, 0.0]
+        return s
+
+    cell.state = state_with_wrench
+    blue = sp.PieceTarget("blue", st.source_xy, 0.0, 1000.0, 1)
+    scene = sp.Scene(st.source_xy, st.kit_xy, st.reject_xy, C(blue=1), [], True, (blue,))
+    events = []
+    picker = kp.VisionIKPicker(arm, grasp_z=0.002, soft_contact_n=18.0, on_event=lambda k, **d: events.append((k, d)))
+    picker.set_scene(scene)
+    arm.go((*st.source_xy, st.hover_z), "hover")
+    res = picker.pick("blue")
+    assert not res.ok and "soft contact" in res.reason
+    assert any(k == "vision_soft_contact" for k, _ in events)
+    # Never descended to grasp_z=2 mm and lifted cleanly back up to hover_z.
+    zs = [pose[2] for cmd, pose in cell.log if cmd == "move_l"]
+    assert min(zs) >= 0.010
+    assert arm.tcp_xyz()[2] == pytest.approx(st.hover_z, abs=1e-3)
+
+
+
