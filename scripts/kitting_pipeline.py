@@ -434,7 +434,7 @@ class VisionIKPicker:
         self._scene = scene
 
     def _effective_grasp_z(self) -> float:
-        z = 0.003 if self.grasp_z is None else float(self.grasp_z)
+        z = 0.002 if self.grasp_z is None else float(self.grasp_z)
         return max(z, self.arm.lim.min_tool_z + 0.001)
 
     def _failed_near(self, color: str, xy: tuple[float, float]) -> bool:
@@ -453,14 +453,18 @@ class VisionIKPicker:
         q_now = arm.q()
         cur_yaw = ik.tool_yaw(arm.tcp_T()) if arm.is_tool_down() else st.yaw
         grasp_z = self._effective_grasp_z()
-        ordered = sorted(
-            matching,
-            key=lambda p: (
-                self._failed_near(color, p.xy),
-                p.estimated_count > 1,
-                math.hypot(p.xy[0] - source_xy[0], p.xy[1] - source_xy[1]),
-            ),
-        )
+        # Crate inner half-extents are ~0.12 m (X) x 0.17 m (Y); pieces near walls risk open-finger (±47 mm) rim hits.
+        def _rank(p):
+            dx = abs(p.xy[0] - source_xy[0])
+            dy = abs(p.xy[1] - source_xy[1])
+            in_edge_zone = dx > 0.075 or dy > 0.120
+            return (in_edge_zone, self._failed_near(color, p.xy), math.hypot(dx, dy), p.estimated_count > 1)
+
+        ordered = sorted(matching, key=_rank)
+        approach_zs = [st.hover_z]
+        low_z = max(st.transfer_min_z + 0.003, 0.150)
+        if low_z < st.hover_z - 0.002:
+            approach_zs.append(low_z)
         for target in ordered:
             # Prefer aligning jaws across the block's narrow axis (target.yaw / +pi); only fall back to st.yaw if unreachable.
             aligned_yaws = sorted(
@@ -468,16 +472,16 @@ class VisionIKPicker:
                 key=lambda y: abs(float(ik.wrap_pi(y - cur_yaw))),
             )
             yaws = [*aligned_yaws, st.yaw]
-            transit_z = max(st.hover_z, st.travel_z)
-            for yaw in yaws:
-                try:
-                    q_top = ik.solve(ik.tool_down_T((*target.xy, transit_z), yaw), arm.offset, q_now, arm.jmin, arm.jmax)
-                    arm.check_path([q_top], "vision pick: transit")
-                    down_path = ik.plan_line(q_top, ik.tool_down_T((*target.xy, grasp_z), yaw), arm.offset, arm.jmin, arm.jmax)
-                    arm.check_path(down_path, "vision pick: descend")
-                    return target, yaw, grasp_z
-                except (ik.IKError, SafetyError):
-                    continue
+            for approach_z in approach_zs:
+                for yaw in yaws:
+                    try:
+                        q_top = ik.solve(ik.tool_down_T((*target.xy, approach_z), yaw), arm.offset, q_now, arm.jmin, arm.jmax)
+                        arm.check_path([q_top], "vision pick: approach")
+                        down_path = ik.plan_line(q_top, ik.tool_down_T((*target.xy, grasp_z), yaw), arm.offset, arm.jmin, arm.jmax)
+                        arm.check_path(down_path, "vision pick: descend")
+                        return target, yaw, grasp_z, approach_z
+                    except (ik.IKError, SafetyError):
+                        continue
         return None
 
     def pick(self, color: str) -> PickResult:
@@ -485,7 +489,7 @@ class VisionIKPicker:
         chosen = self._select_candidate(color)
         if chosen is None:
             return PickResult(False, f"no reachable {color} piece detected for vision-IK pick", 0)
-        target, yaw, grasp_z = chosen
+        target, yaw, grasp_z, approach_z = chosen
         if self.on_event is not None:
             self.on_event(
                 "vision_pick_target",
@@ -493,14 +497,30 @@ class VisionIKPicker:
                 xy=[round(target.xy[0], 4), round(target.xy[1], 4)],
                 yaw_deg=round(math.degrees(yaw), 1),
                 grasp_z=round(grasp_z, 4),
+                approach_z=round(approach_z, 4),
                 clump=target.estimated_count,
             )
         arm.gripper_open()
         arm.require_grip(False)
-        arm.go((*target.xy, st.hover_z), what="vision pick: approach", yaw=yaw)
-        arm.line_to((*target.xy, grasp_z), yaw=yaw, what="vision pick: descend", speed=self.descent_speed)
+        # Already above the crate at hover: transfer directly to (target.xy, approach_z) >= transfer_min_z.
+        if arm.is_tool_down() and arm.tcp_xyz()[2] < st.transfer_min_z - 0.005:
+            arm.line_to((*arm.tcp_xyz()[:2], st.hover_z), yaw=ik.tool_yaw(arm.tcp_T()), what="vision pick: rise")
+        arm.joint_to_pose((*target.xy, approach_z), yaw=yaw, what="vision pick: approach")
+        try:
+            arm.line_to((*target.xy, grasp_z), yaw=yaw, what="vision pick: descend", speed=self.descent_speed)
+        except Exception as exc:
+            # Tolerate gentle crate-floor kiss (e.g. gateway move_l stopped 2 mm from target while arm is still ready).
+            if "stopped" in str(exc) and "from the target" in str(exc):
+                state = arm.cell.state()
+                pos = arm.tcp_xyz()
+                if state.get("mode") == "ready" and float(np.linalg.norm(pos - np.array([*target.xy, grasp_z]))) <= 0.006:
+                    pass
+                else:
+                    raise
+            else:
+                raise
         g = arm.gripper_close()
-        arm.line_to((*target.xy, st.travel_z), yaw=yaw, what="vision pick: lift", speed=self.lift_speed)
+        arm.line_to((*target.xy, approach_z), yaw=yaw, what="vision pick: lift", speed=self.lift_speed)
         g_after = arm.cell.gripper_state()
         w_after = g_after.get("width")
         held = bool(g_after.get("grip_detected")) and (
