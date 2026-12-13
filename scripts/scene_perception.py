@@ -437,6 +437,45 @@ def _workspace_mask(shape, p2t: PixelToTable, workspace_xy, z: float = 0.0) -> n
     return mask
 
 
+def _find_crate_adaptive(hsv, roi_mask, cfg: VisionConfig, one_m_px: float):
+    """Find the grey source crate, stepping the upper V bound down if dim table shadows merged into the rim."""
+    import cv2
+
+    expect_long = cfg.crate_outer_m[0] * one_m_px
+    expect_short = cfg.crate_outer_m[1] * one_m_px
+    h0, h1, s0, s1, v0, v1_cfg = cfg.grey
+    v1_tries = [v1_cfg] + [v for v in (175, 165, 155) if v < v1_cfg]
+    first_found = None
+    for v1 in v1_tries:
+        gm = cv2.bitwise_and(_clean(_range(hsv, (h0, h1, s0, s1, v0, v1)), 5), roi_mask)
+        found = _largest_hull_rect(gm, 0.02 * gm.size)
+        if found is None:
+            continue
+        if first_found is None:
+            first_found = found
+        rect = found[0]
+        long_px, short_px = max(rect[1]), min(rect[1])
+        ratio_ok = 1.15 <= long_px / max(short_px, 1.0) <= 1.65
+        size_ok = (0.72 * expect_long <= long_px <= 1.28 * expect_long) and (
+            0.72 * expect_short <= short_px <= 1.28 * expect_short
+        )
+        if ratio_ok and size_ok:
+            return rect, True, None
+        # Only step V down when the blob was TOO BIG (merged with table shadow); don't retry if too small.
+        if long_px < expect_long and short_px < expect_short:
+            break
+    if first_found is None:
+        return None, False, "source crate not found"
+    rect = first_found[0]
+    long_px, short_px = max(rect[1]), min(rect[1])
+    return (
+        rect,
+        False,
+        f"grey blob {long_px:.0f}x{short_px:.0f}px does not look like the crate "
+        f"(expected ~{expect_long:.0f}x{expect_short:.0f}px): arm in view?",
+    )
+
+
 def detect_bins_global(
     img_bgr: np.ndarray,
     p2t: PixelToTable,
@@ -484,30 +523,13 @@ def detect_bins_global(
     one_m_px = float(np.linalg.norm(px((ref_xy[0] + 0.1, ref_xy[1])) - c0)) * 10.0
 
     hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-    grey_mask = cv2.bitwise_and(_clean(_range(hsv, cfg.grey), 5), ws_mask)
+    crate_roi = ws_mask.copy()
     # Exclude the grey UR3 base pedestal around (0, 0) so it never merges into the grey crate hull.
     base_px = px((0.0, 0.0), 0.0)
-    cv2.circle(grey_mask, (int(round(base_px[0])), int(round(base_px[1]))), int(round(0.16 * one_m_px)), 0, -1)
-    found_crate = _largest_hull_rect(grey_mask, 0.02 * grey_mask.size)
-    crate_ok = found_crate is not None
-    crate_rect = None
-    if found_crate is not None:
-        crate_rect = found_crate[0]
-        long_px, short_px = max(crate_rect[1]), min(crate_rect[1])
-        expect_long = cfg.crate_outer_m[0] * one_m_px
-        expect_short = cfg.crate_outer_m[1] * one_m_px
-        ratio_ok = 1.15 <= long_px / max(short_px, 1.0) <= 1.65
-        size_ok = (0.72 * expect_long <= long_px <= 1.28 * expect_long) and (
-            0.72 * expect_short <= short_px <= 1.28 * expect_short
-        )
-        if not (ratio_ok and size_ok):
-            crate_ok = False
-            notes.append(
-                f"grey blob {long_px:.0f}x{short_px:.0f}px does not look like the crate "
-                f"(expected ~{expect_long:.0f}x{expect_short:.0f}px): arm in view?"
-            )
-    else:
-        notes.append("source crate not found")
+    cv2.circle(crate_roi, (int(round(base_px[0])), int(round(base_px[1]))), int(round(0.16 * one_m_px)), 0, -1)
+    crate_rect, crate_ok, crate_note = _find_crate_adaptive(hsv, crate_roi, cfg, one_m_px)
+    if crate_note is not None:
+        notes.append(crate_note)
 
     outside_crate = ws_mask.copy()
     if crate_ok and crate_rect is not None:
@@ -670,25 +692,13 @@ class CameraScene:
                 out[name] = self.p2t.to_xy(f[0] / w, f[1] / h, z=bin_z, img_shape=shape)
 
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-        mask = _clean(_range(hsv, cfg.grey), 5)
-        mask = cv2.bitwise_and(mask, _roi_mask(mask.shape, c0, 1.6 * self.radius_m * one_m_px + 0.12 * one_m_px))
-        found = _largest_hull_rect(mask, 0.02 * mask.size)
+        crate_roi = _roi_mask((h, w), c0, 1.6 * self.radius_m * one_m_px + 0.12 * one_m_px)
+        base_px = px((0.0, 0.0), 0.0)
+        cv2.circle(crate_roi, (int(round(base_px[0])), int(round(base_px[1]))), int(round(0.16 * one_m_px)), 0, -1)
         counts: Counter = Counter()
-        reliable = found is not None
-        if found is not None:
-            rect = found[0]
-            long_px, short_px = max(rect[1]), min(rect[1])
-            expect_long = cfg.crate_outer_m[0] * one_m_px
-            expect_short = cfg.crate_outer_m[1] * one_m_px
-            ratio_ok = 1.15 <= long_px / max(short_px, 1.0) <= 1.65
-            size_ok = (0.72 * expect_long <= long_px <= 1.28 * expect_long) and (
-                0.72 * expect_short <= short_px <= 1.28 * expect_short
-            )
-            if not (ratio_ok and size_ok):  # e.g. the arm (also grey) is in view and merged with the crate
-                reliable = False
-                notes.append(f"grey blob {long_px:.0f}x{short_px:.0f}px does not look like the crate (expected ~{expect_long:.0f}x{expect_short:.0f}px): arm in view?")
-        else:
-            notes.append("source crate not found")
+        rect, reliable, crate_note = _find_crate_adaptive(hsv, crate_roi, cfg, one_m_px)
+        if crate_note is not None:
+            notes.append(crate_note)
         pieces: tuple[PieceTarget, ...] = ()
         if reliable:
             out["source"] = self.p2t.to_xy(rect[0][0] / w, rect[0][1] / h, z=source_floor_z, img_shape=shape)
