@@ -43,7 +43,7 @@ class JogTests(unittest.TestCase):
         self.check_cycle()
 
     def test_custom_uses_laptop_only(self):
-        def drive(pad, host, token, *, recording):
+        def drive(pad, host, token, *, recording, controls):
             self.assertIs(pad, self.pad.open_pad.return_value)
             self.assertEqual((host, token), ("fake", "dummy"))
             with recording:

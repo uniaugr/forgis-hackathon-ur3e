@@ -86,7 +86,7 @@ def record_jogging(cell: Cell, recorder: EpisodeRecorder, name: str, *,
         raise CellError("An episode is already recording. End it before starting a grasp.")
     if custom_connection is not None:
         try:
-            from scripts.gamepad_teleop import open_pad, teleop
+            from scripts.gamepad_teleop import JogControls, open_pad, teleop
         except ModuleNotFoundError as exc:
             if exc.name != "pygame":
                 raise
@@ -100,7 +100,8 @@ def record_jogging(cell: Cell, recorder: EpisodeRecorder, name: str, *,
 
     session = recorder.recording(name, select_outcome=select_grasp_outcome)
     if custom_connection is not None:
-        teleop(pad, *custom_connection, recording=session)
+        controls = JogControls()
+        teleop(pad, *custom_connection, recording=session, controls=controls)
     else:
         with session:
             native_jog(cell)
@@ -119,7 +120,7 @@ def main(argv: list[str] | None = None) -> int:
 
     jog = commands.add_parser("jog", help="Record a grasp and return to Grasp Home")
     jog.add_argument("--custom", action="store_true",
-                     help="Use the laptop gamepad with simultaneous XYZ controls instead of cell jogging")
+                     help="Laptop pad, no deadman. Left stick XY, RT up, LT down, A speed, B grip, Enter to finish")
 
     start = commands.add_parser("start", help="Start capturing both cameras and robot sensors")
     start.add_argument("task", type=episode_task, help="Language instruction for the demonstration")

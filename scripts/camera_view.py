@@ -253,14 +253,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     ap.add_argument("--host", default=os.environ.get("CELL_HOST", DEFAULT_HOST), help="Cell gateway IP/hostname")
-    ap.add_argument("--token", default=os.environ.get("CELL_TOKEN"), help="Team token (or set CELL_TOKEN / .env)")
+    ap.add_argument("--token", help="Team token (or set CELL_TOKEN / .env)")
     ap.add_argument("--cameras", nargs="+", default=DEFAULT_CAMERAS, help="Camera names to view")
     ap.add_argument("--height", type=int, default=420, help="Display height (px) per camera panel")
     ap.add_argument("--zoom", action="store_true", help="Start with 1:1 focus zoom panel enabled")
     ap.add_argument("--no-hud", action="store_true", help="Start with sharpness/exposure overlay hidden")
     ap.add_argument("--no-window", action="store_true", help="Headless mode: print live camera stats to terminal")
     ap.add_argument("--seconds", type=float, default=0.0, help="With --no-window: stop after N seconds (0 = Ctrl-C)")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.token is None:
+        args.token = os.environ.get("CELL_TOKEN")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -342,7 +345,14 @@ def main(argv: list[str] | None = None) -> int:
             key = cv2.waitKey(50) & 0xFF
             if key in (ord("q"), 27):
                 break
-            if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
+            try:
+                visible = cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE)
+            except cv2.error as exc:
+                # Qt can destroy its receiver before the visibility check on close.
+                if "NULL guiReceiver" not in str(exc):
+                    raise
+                break
+            if visible < 1:
                 break
             if key == ord("z"):
                 show_zoom = not show_zoom

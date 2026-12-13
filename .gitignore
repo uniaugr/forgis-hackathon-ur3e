@@ -151,10 +151,16 @@ activemq-data/
 
 # Environments
 .env
+.env.*
+!.env.example
 .envrc
 .venv
+.venv-*/
+.venv_*/
 env/
 venv/
+venv-*/
+venv_*/
 ENV/
 env.bak/
 venv.bak/

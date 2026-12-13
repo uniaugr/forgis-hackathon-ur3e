@@ -1,5 +1,7 @@
 """Gamepad teleop for the UR3 cell from the laptop (8BitDo or any SDL-supported pad), via cell_api's servo.
 
+For record_episode.py jog --custom, see JogControls below. The standalone controls are:
+
 All 6 degrees of freedom, in two modes (Y switches between them), like the pendant's Move tab:
   TCP mode (start): the tool moves along the base frame's X/Y/Z and turns about RX/RY/RZ, around its own tip;
                     the stick directions copy the pendant's arrows (Feature: Base).
@@ -25,6 +27,7 @@ import argparse
 from contextlib import AbstractContextManager, nullcontext
 import os
 from pathlib import Path
+import select
 import sys
 import threading
 import time
@@ -105,6 +108,7 @@ class XInputUSB:
         self.dev.write(ep_out, bytes([0x01, 0x03, 0x06]), timeout=500)  # LED 1: the pad then sends its state
         self.name = f"{self.dev.manufacturer} {self.dev.product} (X-input over USB)"
         self.report = bytes(20)
+        self.connected = False
         threading.Thread(target=self._loop, daemon=True).start()
 
     def _loop(self):
@@ -113,11 +117,16 @@ class XInputUSB:
                 r = bytes(self.dev.read(self.ep_in, 32, timeout=200))
                 if len(r) >= 14 and r[0] == 0x00 and r[1] == 0x14:
                     self.report = r
+                    self.connected = True
             except self._usb.core.USBTimeoutError:
                 pass
             except self._usb.core.USBError:
-                self.report = bytes(20)  # unplugged: everything at rest (deadman released)
+                self.connected = False
+                self.report = bytes(20)
                 time.sleep(0.5)
+
+    def attached(self):
+        return self.connected
 
     def get_button(self, b):
         r = self.report
@@ -180,6 +189,51 @@ def read_inputs(pad):
     }
 
 
+class JogControls:
+    """Cell jog layout for recorded grasps. The gripper starts open at Grasp Home."""
+
+    def __init__(self):
+        self.fast = False
+        self.closed = False
+        self.neutral_seen = False
+        self.previous = set()
+
+    def read(self, pad):
+        pygame.event.pump()
+        if not pad.attached():
+            raise CellError("Gamepad disconnected. Ending custom jogging.")
+        b = pad.get_button
+        buttons = {key for key in (pygame.CONTROLLER_BUTTON_A, pygame.CONTROLLER_BUTTON_B)
+                   if b(key)}
+        pressed = buttons - self.previous
+        self.previous = buttons
+        rt = axis(pad, pygame.CONTROLLER_AXIS_TRIGGERRIGHT)
+        lt = axis(pad, pygame.CONTROLLER_AXIS_TRIGGERLEFT)
+        yaw = float(b(pygame.CONTROLLER_BUTTON_RIGHTSTICK))
+        if b(pygame.CONTROLLER_BUTTON_LEFTSHOULDER):
+            yaw = -yaw
+        motion = np.array([-axis(pad, pygame.CONTROLLER_AXIS_LEFTY),
+                           -axis(pad, pygame.CONTROLLER_AXIS_LEFTX), rt - lt,
+                           -axis(pad, pygame.CONTROLLER_AXIS_RIGHTX),
+                           axis(pad, pygame.CONTROLLER_AXIS_RIGHTY), yaw])
+        if not self.neutral_seen:
+            self.neutral_seen = not (buttons or rt or lt or motion.any())
+            if self.neutral_seen:
+                print("Custom jogging active. Sticks and triggers move immediately.")
+            return dict(quit=False, close=False, open=False, twist=np.zeros(6))
+
+        if pygame.CONTROLLER_BUTTON_A in pressed:
+            self.fast = not self.fast
+            print("Jog speed:", "fast" if self.fast else "slow")
+        toggle = pygame.CONTROLLER_BUTTON_B in pressed
+        if toggle:
+            self.closed = not self.closed
+        motion[:3] *= 0.10 if self.fast else 0.03
+        motion[3:] *= np.deg2rad(30 if self.fast else 10)
+        return dict(quit=False, close=toggle and self.closed,
+                    open=toggle and not self.closed, twist=motion)
+
+
 def probe(pad):
     print("Probe mode: nothing moves. Ctrl-C to quit.")
     while True:
@@ -204,10 +258,11 @@ class Gripper:
 
     def send(self, close):
         if self._worker is not None and self._worker.is_alive():
-            return
+            return False
         fn = self.cell.gripper_close if close else self.cell.gripper_open
         self._worker = threading.Thread(target=self._run, args=(fn,), daemon=True)
         self._worker.start()
+        return True
 
     def finish_recorded_command(self):
         if self._worker is not None:
@@ -293,7 +348,7 @@ def tcp_to_joints(q, offset, twist):
     return qd
 
 
-def teleop(pad, host, token, *, recording: AbstractContextManager[str] | None = None):
+def teleop(pad, host, token, *, controls=None, recording: AbstractContextManager[str] | None = None):
     cell = Cell(host, token)
     caps = cell.capabilities()
     if "servo" not in caps["commands"]:
@@ -309,17 +364,20 @@ def teleop(pad, host, token, *, recording: AbstractContextManager[str] | None = 
             state = cell.state()
             if state["mode"] != "ready":
                 raise SystemExit(f"Robot mode changed to {state['mode']!r} during recorder startup.")
-        run_servo(pad, cell, host, token, state, recording=recording is not None)
+        run_servo(pad, cell, host, token, state, recording=recording is not None, controls=controls)
 
 
-def run_servo(pad, cell, host, token, state, *, recording):
+def run_servo(pad, cell, host, token, state, *, recording, controls=None):
     offset = fit_tool_offset(state)
     grip = Gripper(host, token)
     arm = ArmWatcher(host, token, state["position"])
     q = list(state["position"])   # where the arm is commanded to be *now*
     tcp_mode, mode_was = True, 0
     print(f"Tool tip {np.round(kin.tcp(q, offset)[:3, 3] * 1000)} mm in the base frame.")
-    print("Servo starting in TCP mode. Hold LB to move, Y switches TCP/joint mode, Start quits.")
+    if controls is None:
+        print("Servo starting in TCP mode. Hold LB to move, Y switches TCP/joint mode, Start quits.")
+    else:
+        print("Release sticks, triggers and buttons. No deadman. A speed, B gripper. Press Enter on the laptop to finish.")
     stop_servo = True
     try:
         try:
@@ -331,19 +389,25 @@ def run_servo(pad, cell, host, token, state, *, recording):
         while True:
             now = time.monotonic()
             dt, last = min(now - last, 0.1), now
-            s = read_inputs(pad)
+            if controls is not None and select.select([sys.stdin], [], [], 0)[0]:
+                input()
+                break
+            s = controls.read(pad) if controls is not None else read_inputs(pad)
             if s["quit"]:
                 break
-            if s["close"]:
-                grip.send(close=True)
-            elif s["open"]:
-                grip.send(close=False)
-            if s["mode"] and not mode_was:
+            if s["close"] or s["open"]:
+                accepted = grip.send(close=s["close"])
+                if controls is not None and not accepted:
+                    controls.closed = not controls.closed
+                    print("Gripper still busy. Press again when stationary.")
+            if s.get("mode") and not mode_was:
                 tcp_mode = not tcp_mode
                 print("\nmode:", "TCP" if tcp_mode else "joint")
-            mode_was = s["mode"]
+            mode_was = s.get("mode")
 
-            if not s["deadman"]:
+            if controls is not None:
+                v = list(tcp_to_joints(np.array(q), offset, s["twist"]))
+            elif not s["deadman"]:
                 v = [0.0] * 6
             elif tcp_mode:
                 v = list(tcp_to_joints(np.array(q), offset, tcp_velocity(s)))
@@ -364,6 +428,8 @@ def run_servo(pad, cell, host, token, state, *, recording):
             try:
                 cell.servo(times, points)
             except Exception as e:  # noqa: BLE001  (a refused batch, e.g. a joint limit: the last one runs on)
+                if controls is not None:
+                    raise
                 print("\nrefused:", e)
                 q = list(arm.position)
             time.sleep(max(0.0, DT - (time.monotonic() - now)))
