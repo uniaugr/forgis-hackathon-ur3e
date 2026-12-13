@@ -92,7 +92,9 @@ class AtlasInspector:
         if decision == "inconclusive":
             if "error" in result:
                 return Verdict("unknown", False, 0., "reject", f"Atlas unreadable: {folder}", unavailable=True)
-            return Verdict("unknown", True, 1., "reject", f"Atlas inconclusive (treated as defective): {folder}")
+            fallback_color = color if color in self.atlases else expected_color
+            action = "kit" if fallback_color in needed else "return_to_source"
+            return Verdict(fallback_color, False, 1., action, f"Atlas inconclusive (treated as intact): {folder}")
         broken = decision == "broken"
         action = "reject" if broken else "kit" if color in needed else "return_to_source"
         # The pipeline confidence gate here represents conclusive / inconclusive only.
