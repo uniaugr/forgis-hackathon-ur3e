@@ -10,7 +10,7 @@
         HOVER     IK to the grey box centre, 17 cm above its floor (tool z 0.182 m)
         PICK      ask the VLA (GR00T) to grasp that colour, then ALWAYS return to the hover pose
                   failed -> open gripper, retry (re-observe, colour re-chosen; a colour that fails twice is deprioritised)
-        CHECK     held piece goes to the fixed check position (always IK, base-frame TCP); Qwen inspector: colour + defect -> kit | reject | back
+        CHECK     held piece goes to the fixed check position (always IK, base-frame TCP); two-view atlas: colour + defect -> kit | reject | back
         PLACE     to the centre of the destination box, drop, then return to the hover pose above the grey box
 
 Pieces (each one a plain class you can swap or test alone):
@@ -19,12 +19,12 @@ Pieces (each one a plain class you can swap or test alone):
                 (workspace box, table height, joint limits, no branch flip) BEFORE the command is sent.
   Scene source  scene_perception.CameraScene (head camera) or BookkeepingScene (no vision: sim, tests, dry runs)
   PickPolicy    GrootPicker (closed loop, the learned policy) or ScriptedPicker (open loop, for tests and fallback)
-  Inspector     HttpInspector (scripts/defect_inspector_*.py service) or NullInspector
+  Inspector     AtlasInspector (default), HttpInspector (optional service), or NullInspector (simulation)
   KittingRun    the state machine, with an event log (runs/<ts>/events.jsonl) and a status.json the UI can poll.
 
 Run:
   python scripts/kitting_pipeline.py --sim --instruction "3 blue, 1 black, 1 beige"       # pure simulation, no network
-  python scripts/kitting_pipeline.py --instruction "..." --picker groot --inspector http    # DRY RUN on the live cell:
+  python scripts/kitting_pipeline.py --instruction "..." --picker groot --inspector atlas    # DRY RUN on the live cell:
                                                     reads state/cameras, calls the policy, moves NOTHING
   python scripts/kitting_pipeline.py ... --execute                                        # moves the arm (see below)
 
@@ -897,7 +897,8 @@ def main(argv=None) -> int:
     ap.add_argument("--sim", action="store_true", help="pure simulation: no network, scripted picker, null inspector")
     ap.add_argument("--execute", action="store_true", help="really move the arm (default: dry run on the live cell, nothing sent)")
     ap.add_argument("--picker", choices=("groot", "scripted"), default="groot")
-    ap.add_argument("--inspector", choices=("http", "none"), default="http")
+    ap.add_argument("--inspector", choices=("atlas", "http", "none"), default="atlas")
+    ap.add_argument("--atlas-root", type=Path, default=REPO / "captures" / "defect-baselines")
     ap.add_argument("--groot-server", default="127.0.0.1:5555")
     ap.add_argument("--inspector-url", default="http://127.0.0.1:8090")
     ap.add_argument("--host", default=os.environ.get("CELL_HOST", "192.168.252.40"))
@@ -905,8 +906,8 @@ def main(argv=None) -> int:
     ap.add_argument("--time-limit", type=float, default=600.0)
     ap.add_argument("--run-dir", default=None, help="default runs/<timestamp>")
     args = ap.parse_args(argv)
-    if args.execute and (args.sim or args.picker != "groot" or args.inspector != "http"):
-        ap.error("--execute requires the live GR00T picker and HTTP inspector")
+    if args.execute and (args.sim or args.picker != "groot" or args.inspector == "none"):
+        ap.error("--execute requires the live GR00T picker and an atlas or HTTP inspector")
     if not math.isfinite(args.time_limit) or args.time_limit <= 0:
         ap.error("--time-limit must be finite and positive")
 
@@ -973,7 +974,13 @@ def main(argv=None) -> int:
         picker: PickPolicy = GrootPicker(arm, policy)
     else:
         picker = ScriptedPicker(arm)
-    inspector: Inspector = HttpInspector(cell, args.inspector_url) if args.inspector == "http" else NullInspector()
+    if args.inspector == "atlas":
+        from atlas_inspector import AtlasInspector
+        inspector: Inspector = AtlasInspector(cell, args.atlas_root, run_dir / "inspection")
+    elif args.inspector == "http":
+        inspector = HttpInspector(cell, args.inspector_url)
+    else:
+        inspector = NullInspector()
 
     scenes = None  # None: KittingRun's own bookkeeping (nominal boxes + tally)
     if not args.sim and (args.vision == "camera" or (args.vision == "auto" and HOMOGRAPHY_FILE.exists())):

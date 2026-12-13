@@ -128,6 +128,7 @@ class Segment:
 class Recorder:
     t: float = 0.0
     segments: list = field(default_factory=list)
+    drags: list = field(default_factory=list)
     phases: list = field(default_factory=list)  # (t, phase, info)
     notes: list = field(default_factory=list)  # (t, text)
     last_counts: list = field(default_factory=list)  # (t, Counter) from the camera

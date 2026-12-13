@@ -2,6 +2,11 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
+## 2026-12-13 — Atlas inspection and closed-gripper recovery (Codex, joseph/pipeline-shell)
+- Integrated the OpenCV baseline from joseph/defect-baselines at c795a3e. Added two-camera colour matching,
+  pair logs, a closed-jaw simulation check and a full oracle-picking video demo. Synthetic screw and foot defects
+  were rejected. Real reference captures and contact validation remain outstanding.
+
 ## 2026-12-13 — First-miss scrambling and inspection TCP (Codex, joseph/pipeline-shell)
 - The simulated scrambler now acts after one missed pick and targets that colour. The pipeline and demos share
   the measured base-frame inspection TCP. Verified the simulated pose during inspection and successful recovery

@@ -76,15 +76,23 @@ class SimScramble:
         piece, path = plan
         self.arm.require_grip(False)
         self.arm.go(path[-1], "scramble hover")
+        closed = self.arm.gripper_close()
+        self.arm.require_grip(False)
+        if not 0 <= closed["width"] <= 0.002:
+            raise kp.SafetyError("scramble requires closed empty jaws")
+        self.log.event("scramble_closed", color=color)
         for label, xyz in zip(("lower", "extend", "contact", "drag", "lift", "centre", "hover"), path):
             self.arm.line_to(xyz, what=f"scramble {label}")
             if label == "drag":
                 start = piece.xy.copy()
-                # Ideal top contact. No closing, lifting or reclassification of the piece.
+                # Ideal top contact with closed jaws. The piece stays on the floor.
                 piece.xy = np.array(xyz[:2])
+                segment = self.arm.cell.rec.segments[-1]
+                self.arm.cell.rec.drags.append((piece.id, segment.t0, segment.t1, start, piece.xy.copy()))
                 self.moves.append((piece.id, start, piece.xy.copy()))
                 self.log.event("scramble", color=piece.color, piece=piece.id,
                                start=start.tolist(), end=piece.xy.tolist())
+        self.arm.gripper_open()
         return True  # KittingRun reobserves before choosing again.
 
 

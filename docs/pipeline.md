@@ -1,7 +1,7 @@
 # Kitting pipeline shell and IK
 
 `scripts/kitting_pipeline.py` is the outer loop: colour recipe -> observe -> choose -> pick -> check -> place, until the kit is right.
-Built on the teammates' `scripts/motion_primitives.py` (taught home, `move_j`), the GR00T client and the Qwen inspector.
+Built on the teammates' `scripts/motion_primitives.py` (taught home, `move_j`), the GR00T client and the two-view OpenCV atlas.
 
 ```
 "3 blue, 1 black, 1 beige"
@@ -14,7 +14,7 @@ Built on the teammates' `scripts/motion_primitives.py` (taught home, `move_j`), 
    HOVER    IK to the grey box centre, 17 cm above its floor (tool z 0.182 m, tool down)
    PICK     the VLA grasps that colour; then ALWAYS back to the hover pose
             failed -> open, reobserve, attempt targeted SCRAMBLE if enabled, reobserve after a drag
-   CHECK    held piece to the fixed check position (IK with configured TCP quaternion) -> Qwen: colour + defect -> kit | reject | return_to_source
+   CHECK    held piece to the fixed check position (IK with configured TCP quaternion) -> atlas: colour + defect -> kit | reject | return_to_source
    PLACE    centre of the destination box (as detected), drop, back to the hover pose above the grey box
 ```
 The tally uses the inspected colour. The shell checks grip at pickup, before and after inspection, and at the drop.
@@ -56,14 +56,39 @@ Classical colour segmentation on the head camera (cam2), no model. Needs the arm
   demo lighting: `python scripts/scene_perception.py --image frame.jpg --out overlay.jpg`. Touching same-colour pieces are
   estimated; pieces under something are not seen.
 
+## Atlas inspection and full offline demo
+
+```bash
+uv run --no-project --with numpy --with opencv-python-headless --with pillow --with imageio-ffmpeg python scripts/demo_atlas.py
+```
+
+The demo writes an MP4, event log and seven JPEG pairs with regional scores under `runs/atlas-demo/<timestamp>/`.
+The oracle picker and pile observations use true simulated positions. Staged defects change the rendered pixels.
+The same OpenCV inspector used by the CLI sees only the JPEGs. The front view shows the screw and the back
+shows the rail foot. Random shifts, noise and lighting changes exercise alignment. The demo includes one
+unreachable pick, a closed-jaw scramble, two rejects and replacements. Inspection dwell and movement times
+are illustrative. The simpler `--sim` smoke test still uses scripted picks and no camera inspection.
+
+The pipeline defaults to `--inspector atlas` outside simulation. Supply `--atlas-root DIR` (default
+`captures/defect-baselines`) with `blue/config.json`, `black/config.json` and `beige/config.json`. Each uses
+the [branch schema](defect-baselines.md) with a front (cam2) and back (cam1) intact reference at the same
+resolution as the cameras. Each reference pair must pass its own atlas before the run starts. Use textured,
+colour-bearing housing anchors. The adapter matches aligned anchors against all three colours. Its provisional
+limits are 25 mean absolute BGR levels per view and an 8-level gap to the next candidate. Validate these limits,
+regions and per-feature thresholds on held-out physical parts before live use. Never use demo fixtures as calibration.
+
+Both views must align for colour identification. A broken feature in either view rejects the piece. An ambiguous
+pair is recaptured once, then the run stops if still inconclusive. Confidence here is a binary gate. Each pair
+and detailed scores are saved in the run's `inspection/` folder. The older HTTP backend remains selectable.
+
 ## Run
 ```bash
 python scripts/kitting_pipeline.py --sim --instruction "3 blue, 1 black, 1 beige"       # pure simulation, no network
-CELL_TOKEN=... python scripts/kitting_pipeline.py --instruction "..." --picker groot --inspector http   # DRY RUN, live reads only
+CELL_TOKEN=... python scripts/kitting_pipeline.py --instruction "..." --picker groot --inspector atlas   # DRY RUN, live reads only
 CELL_TOKEN=... python scripts/kitting_pipeline.py --instruction "..." --execute                         # moves the arm
 ```
 `--execute` needs: `config/workspace_box.json`, `config/stations.json` (incl. `inspect_xyz`), `config/overhead_homography.json`,
-the GR00T picker, the HTTP inspector and someone at the emergency stop. The station file must include
+the GR00T picker, the atlas or HTTP inspector and someone at the emergency stop. The station file must include
 `source_xy`, `kit_xy`, `reject_xy`, `source_floor_z`, `source_top_z`, `kit_top_z`, `reject_top_z` and `inspect_xyz` for execution. Dry run simulates every motion on a virtual copy of the arm (`scripts/fake_cell.py`).
 Outputs: `runs/<ts>/events.jsonl` and `runs/<ts>/status.json` (phase, counts, elapsed; poll it from a UI).
 
@@ -84,8 +109,8 @@ Outputs: `runs/<ts>/events.jsonl` and `runs/<ts>/status.json` (phase, counts, el
 
 Run `python scripts/demo_scramble.py` with NumPy. The demo installs a reset hook on the virtual cell.
 After one failed pick, it selects a visible piece of the missed colour, checks a lower approach and a
-short inward slide with IK, then returns to hover and reobserves. It never closes the gripper during
-the slide. The example beige piece starts 64 mm from the crate centre and ends 14 mm from it.
+short inward slide with IK. At hover it closes the empty gripper and confirms no grip and a simulated width
+of at most 2 mm. It keeps the jaws closed for the slide, returns to hover, opens and reobserves. The example beige piece starts 64 mm from the crate centre and ends 14 mm from it.
 The normal picker, inspector and drop handle the next cycle. Hidden targets, blocked sweeps, insufficient
 wall clearance and unreachable paths produce no scramble motion.
 

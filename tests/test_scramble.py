@@ -22,7 +22,7 @@ def test_scramble_recovers_an_unreachable_beige_without_grasping_blue():
     assert np.linalg.norm(start - end) == pytest.approx(0.05)
     assert np.linalg.norm(end - world.crate) < np.linalg.norm(start - world.crate)
     assert blue.state == "pile" and np.array_equal(blue.xy, original)
-    assert sum(k == "gripper_close" for k, _ in run.arm.cell.log) == 1
+    assert [held for k, held in run.arm.cell.log if k == "gripper_close"] == [False, True]
 
 
 @pytest.mark.parametrize("problem", ["hidden", "unreliable", "blocked", "wall", "centred", "out_of_reach"])
@@ -71,7 +71,7 @@ def test_inspection_uses_supplied_base_frame_tcp_after_first_miss(monkeypatch):
     monkeypatch.setattr(run.log, "event", lambda name, **data: events.append(name))
     assert run.run().success
     assert events[events.index("pick"):events.index("inspect")] == [
-        "pick", "observe", "scramble", "observe", "choose", "pick"]
+        "pick", "observe", "scramble_closed", "scramble", "observe", "choose", "pick"]
     assert len(observed) == 1
     np.testing.assert_allclose(observed[0], expected, atol=1e-7)
 
