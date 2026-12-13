@@ -730,3 +730,128 @@ def test_stop_error_is_reported_without_retrying_motion():
     result = kp.KittingRun(arm, kp.ScriptedPicker(arm), kp.NullInspector(), {"blue": 1}).run()
     assert not result.success and "stop unconfirmed" in result.reason
     assert cell.holding and not cell.log
+
+
+# ----------------------------------------------------------------------------- real VLA + real robot integration
+REAL_UR3_JMIN = [-3.2289, -3.1416, -2.7925, -3.1416, 0.0, -float("inf")]
+REAL_UR3_JMAX = [3.2289, 0.0, 0.0, 0.0, 3.1416, float("inf")]
+
+
+def test_camera_framing_matches_cell_dataset_crop():
+    pytest.importorskip("cv2")
+    import groot_policy_client as gpc
+
+    # Full-sensor Basler cam2 (2840x2840): paint border red (BGR 0,0,255) outside 2240x1680 ROI, green inside.
+    cam2_full = np.zeros((2840, 2840, 3), dtype=np.uint8)
+    cam2_full[:, :] = (0, 0, 255)  # red in BGR
+    cam2_full[580 : 580 + 1680, 300 : 300 + 2240] = (0, 255, 0)  # green in BGR
+    out2 = gpc.format_camera_frame(cam2_full, "cam2")
+    assert out2.shape == (480, 640, 3) and out2.dtype == np.uint8
+    assert out2[:, :, 1].min() > 240 and out2[:, :, 0].max() < 15  # pure RGB green, border cropped away
+
+    # Already dataset-mode cam2 (1680x2240): blue in BGR -> RGB (0, 0, 255), no over-cropping.
+    cam2_ds = np.full((1680, 2240, 3), (255, 0, 0), dtype=np.uint8)
+    out2_ds = gpc.format_camera_frame(cam2_ds, "cam2")
+    assert out2_ds.shape == (480, 640, 3) and tuple(out2_ds[0, 0]) == (0, 0, 255)
+
+    # Wrist cam1 (1280x720 16:9): paint side margins red outside centred 960x720 4:3 crop, blue inside.
+    cam1 = np.zeros((720, 1280, 3), dtype=np.uint8)
+    cam1[:, :] = (0, 0, 255)
+    cam1[:, 160 : 160 + 960] = (255, 0, 0)
+    out1 = gpc.format_camera_frame(cam1, "cam1")
+    assert out1.shape == (480, 640, 3) and out1[:, :, 2].min() > 240 and out1[:, :, 0].max() < 15
+
+
+def test_groot_picker_closes_at_real_ur3_strict_level_and_uses_hold_tail():
+    st, cell, arm = make(crate=False)
+    arm.joint_to_pose((*st.source_xy, st.start_z))
+    servos = []
+    orig_servo = cell.servo
+
+    def record_servo(times, positions):
+        servos.append((list(times), [list(p) for p in positions]))
+        return orig_servo(times, positions)
+
+    cell.servo = record_servo
+
+    class RealGripPolicy(FakePolicy):
+        def get_action(self, obs):
+            act, info = super().get_action(obs)
+            # Real ur3_strict holds wide blocks at gripper 0.38 (below the old 0.60 threshold).
+            act["gripper"] = np.where(act["gripper"] > 0.5, 0.38, 0.0)
+            return act, info
+
+    picker = kp.GrootPicker(arm, RealGripPolicy(arm.offset), helpers=FakeHelpers, sleep=lambda s: None, max_steps=400)
+    res = picker.pick("blue")
+    assert res.ok, res.reason
+    assert not cell.servo_on
+    # Every active batch ends with a stationary hold tail <= 2.9s, and a 2.9s hold precedes gripper_close().
+    assert any(len(t) == 1 and t[0] == pytest.approx(2.9) for t, _ in servos)
+    for t, p in servos:
+        assert t[-1] <= 2.9 and all(b > a for a, b in zip(t[:-1], t[1:]))
+        if len(t) > 1:
+            assert p[-1] == p[-2]
+
+
+def test_groot_picker_real_ur3_inf_limits_mode_and_follow_error():
+    import groot_policy_client as gpc
+
+    st, cell, arm = make(crate=False)
+    cell._jmin = np.array(REAL_UR3_JMIN, dtype=float)
+    cell._jmax = np.array(REAL_UR3_JMAX, dtype=float)
+    arm.jmin, arm.jmax = cell._jmin.copy(), cell._jmax.copy()
+    q0 = np.array([-0.3742, -2.2225, -0.5418, -1.9478, 1.5623, -0.0787])
+    cell.q = q0.copy()
+    chunk = np.tile(q0, (8, 1)) + np.linspace(0.005, 0.04, 8)[:, None] * np.array([0, 0, 0, 0, 0, 1.0])
+    times, pts = gpc.to_servo(q0, chunk, 1 / 15, arm.jmin, arm.jmax, None, arm.offset)
+    assert len(times) == 8 and np.all(np.isfinite(pts))
+
+    # Protective stop during pick must abort with SafetyError and stop servo.
+    class ModeFlipPolicy(FakePolicy):
+        def get_action(self, obs):
+            act, info = super().get_action(obs)
+            cell.mode = "protective_stop"
+            return act, info
+
+    picker = kp.GrootPicker(arm, ModeFlipPolicy(arm.offset), helpers=FakeHelpers, sleep=lambda s: None)
+    with pytest.raises(kp.SafetyError, match="protective_stop"):
+        picker.pick("blue")
+    assert not cell.servo_on
+
+    # Follow error when the arm does not move to commanded endpoint.
+    cell.mode = "ready"
+    cell.servo = lambda times, positions: "ok"  # swallows motion without updating cell.q
+    class BigMovePolicy:
+        def get_action(self, obs):
+            q = np.asarray(obs["q"])
+            c = np.tile(q, (16, 1))
+            c[:, 5] += np.linspace(0.05, 0.5, 16)
+            return {"arm": c[None], "gripper": np.zeros((1, 16, 1))}, {}
+
+    picker2 = kp.GrootPicker(arm, BigMovePolicy(), helpers=FakeHelpers, sleep=lambda s: None)
+    with pytest.raises(kp.SafetyError, match="did not follow"):
+        picker2.pick("blue")
+    assert not cell.servo_on
+
+
+def test_ur_ik_and_preflight_diagnose_real_ur3_joint_limits_and_observe_box():
+    st, cell, arm = make(box=(-0.02, -0.59, 0.0, 0.48, 0.06, 0.44))
+    arm.jmin = np.array(REAL_UR3_JMIN, dtype=float)
+    arm.jmax = np.array(REAL_UR3_JMAX, dtype=float)
+    st.inspect_xyz = (0.4485679386139934, -0.26484004322228516, 0.5251909007138301)
+    st.inspect_quat = (0.38635313271831406, 0.01966230069434972, 0.9210082215670332, 0.045700181357192456)
+    with pytest.raises(ik.IKError, match="kinematic solutions.*violates"):
+        ik.solve(st.inspect_T(), arm.offset, np.array([-0.33, -2.08, -1.11, -1.40, 1.44, -1.95]), arm.jmin, arm.jmax)
+    problems = arm.preflight()
+    assert any(p.startswith("check position") and "violates" in p for p in problems)
+    assert any(p.startswith("observe pose") for p in problems)
+
+
+def test_load_dotenv_preserves_exported_env(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text('FOO_TEST_VAR="from_file"\nBAR_TEST_VAR=keep_me\n')
+    monkeypatch.setenv("BAR_TEST_VAR", "already_set")
+    monkeypatch.delenv("FOO_TEST_VAR", raising=False)
+    kp.load_dotenv(env_file)
+    assert kp.os.environ["FOO_TEST_VAR"] == "from_file"
+    assert kp.os.environ["BAR_TEST_VAR"] == "already_set"

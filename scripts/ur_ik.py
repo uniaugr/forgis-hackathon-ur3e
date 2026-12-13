@@ -191,10 +191,29 @@ def select_solution(
 
 def solve(T_tcp, offset, q_seed, jmin=UR3_JOINT_MIN, jmax=UR3_JOINT_MAX, margin: float = 0.02) -> np.ndarray:
     """One joint vector (nearest to q_seed, within limits) for a TCP pose, or IKError."""
-    q = select_solution(ik_tcp(T_tcp, offset), q_seed, jmin, jmax, margin)
+    sols = ik_tcp(T_tcp, offset)
+    q = select_solution(sols, q_seed, jmin, jmax, margin)
     if q is None:
         p = np.asarray(T_tcp)[:3, 3]
-        raise IKError(f"no joint solution within limits for the tool at {np.round(p, 3).tolist()}")
+        if not sols:
+            raise IKError(f"no joint solution (kinematically unreachable) for the tool at {np.round(p, 3).tolist()}")
+        lo, hi = np.asarray(jmin, dtype=float) + margin, np.asarray(jmax, dtype=float) - margin
+        seed = np.asarray(q_seed, dtype=float)
+        best_viol = None
+        for cand in sols:
+            viol = []
+            for j in range(6):
+                vals = [cand[j] + k * TWO_PI for k in (-2, -1, 0, 1, 2)]
+                if not any(lo[j] <= v <= hi[j] for v in vals):
+                    nearest = min(vals, key=lambda v: abs(v - seed[j]))
+                    viol.append(f"j{j + 1}={nearest:.2f} not in [{lo[j]:.2f},{hi[j]:.2f}]")
+            if best_viol is None or len(viol) < len(best_viol):
+                best_viol = viol
+        detail = "; ".join(best_viol or [])
+        raise IKError(
+            f"no joint solution within limits for the tool at {np.round(p, 3).tolist()} "
+            f"({len(sols)} kinematic solutions, closest violates {detail})"
+        )
     return q
 
 

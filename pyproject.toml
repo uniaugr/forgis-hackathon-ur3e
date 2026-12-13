@@ -7,7 +7,10 @@ dependencies = [
     "cell-api[images]",
     "mcap>=1.7.0",
     "mcap-ros2-support>=0.7.0",
+    "msgpack>=1.1.0",
+    "msgpack-numpy>=0.4.8",
     "pyarrow>=25.0.1",
+    "pyzmq>=26.0.0",
 ]
 
 [tool.uv.sources]

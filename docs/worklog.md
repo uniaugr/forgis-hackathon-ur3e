@@ -2,6 +2,13 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
+## 2026-12-13 — Align kitting shell with live `groot-inference` VLA and real `UR3_1` cell (joseph/pipeline-shell)
+- Verified read-only against live `UR3_1` (`192.168.252.40:5560`), live `groot-inference:5558` (`ur3_strict_2k/checkpoint-2000`), and the `ur3_strict` dataset.
+- Fixed camera framing in `scripts/groot_policy_client.py` (`format_camera_frame` / `as_recorded`: `cam2` `2840x2840` -> centred `2240x1680` ROI -> `640x480`; `cam1` `1280x720` -> centred `960x720` -> `640x480`) and parallelised camera grabs (~0.41 s).
+- Hardened `GrootPicker` for real-robot timing and `ur3_strict`: lowered gripper close threshold `0.60 -> 0.30` (real blocks close at `0.36..0.79`), raised step budget `160 -> 900` (with 90 s cap), added 2.0 s stationary servo hold tails (capped at 2.9 s) plus a fresh 2.9 s hold before blocking `gripper_close()`, and added mid-pick mode + follow-error checks.
+- Added `pyzmq`, `msgpack`, `msgpack-numpy` to `pyproject.toml`/`uv.lock`, updated `FakeCell(real=live)` to inherit real `capabilities()` limits (incl. `±inf` on j6) and fitted tool offset, improved `ur_ik.solve()` / `Arm.preflight()` diagnostics, added `.env` loading, `--check-only`, default `--groot-server 127.0.0.1:5558`, and `scripts/run_groot_tunnel.sh`.
+- 121 offline tests pass; live read-only `--check-only` and `groot_policy_client.py` dry run succeeded (obs 0.41 s, policy 0.57–1.05 s, first jump 0.32 deg, no arm motion). Surfaced live blockers: cell in `freedrive`, `inspect_xyz`/`inspect_quat` violates real UR3 `joint_min..joint_max` (6 raw IK solutions, none inside limits) and `workspace_box.json` (`z=0.525 > 0.44`), `HOME_JOINTS` `x=-0.088 < -0.02`, and remaining config/calibration/atlas files.
+
 ## 2026-12-13 — Atlas inspection and closed-gripper recovery (Codex, joseph/pipeline-shell)
 - Integrated the OpenCV baseline from joseph/defect-baselines at c795a3e. Added two-camera colour matching,
   pair logs, a closed-jaw simulation check and a full oracle-picking video demo. Synthetic screw and foot defects

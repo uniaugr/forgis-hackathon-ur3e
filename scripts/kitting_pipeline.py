@@ -271,6 +271,14 @@ class Arm:
                 self.check_points(ik.sample_path_cartesian([q], self.offset), "check position")
             except (ik.IKError, SafetyError) as exc:
                 problems.append(f"check position {np.round(T[:3, 3], 3).tolist()}: {exc}")
+        q_obs = None if st.observe_joints is None else np.array(st.observe_joints, dtype=float)
+        if q_obs is None:
+            q_obs = self.home_joints()
+        if q_obs is not None:
+            try:
+                self.check_path([q_obs], "observe pose")
+            except SafetyError as exc:
+                problems.append(f"observe pose: {exc}")
         return problems
 
     def is_tool_down(self, tol_deg: float = 8.0) -> bool:
@@ -398,20 +406,28 @@ class GrootPicker:
     """Closed-loop pick with the GR00T policy server (scripts/groot_policy_client.py does the same for a lone task).
 
     Reads both cameras + joints + gripper, asks the server for a 16-step chunk, runs the first `execution_horizon`
-    steps through the clamped servo (to_servo: joint limits, speed, lead, workspace box), closes the gripper when
-    the policy says so, and stops once the block is lifted (closed and the tool raised by `lift_margin_m`).
+    steps through the clamped servo (to_servo: joint limits, speed, lead, workspace box) with a stationary hold tail
+    so the cell's 1 s servo watchdog never fires during network + GPU latency, closes the gripper when the policy
+    requests it (threshold 0.30 for real ur3_strict blocks), and stops once the block is lifted by `lift_margin_m`.
     """
 
     PROMPT = "pick a {color} terminal block and lift it"
 
-    def __init__(self, arm: Arm, policy, hz: float = 15.0, execution_horizon: int = 8, max_steps: int = 160,
-                 lift_margin_m: float = 0.03, sleep=time.sleep, helpers=None) -> None:
-        if execution_horizon <= 0 or max_steps <= 0 or not math.isfinite(hz) or hz <= 0 or not 0 < lift_margin_m < math.inf:
+    def __init__(self, arm: Arm, policy, hz: float = 15.0, execution_horizon: int = 8, max_steps: int = 900,
+                 lift_margin_m: float = 0.03, close_threshold: float = 0.30, hold_tail_s: float = 2.0,
+                 pick_timeout_s: float | None = 90.0, sleep=time.sleep, clock=time.monotonic,
+                 helpers=None, on_step=None) -> None:
+        if (execution_horizon <= 0 or max_steps <= 0 or not math.isfinite(hz) or hz <= 0
+                or not 0 < lift_margin_m < math.inf or not 0 < close_threshold <= 1.0
+                or not math.isfinite(hold_tail_s) or hold_tail_s < 0
+                or (pick_timeout_s is not None and (not math.isfinite(pick_timeout_s) or pick_timeout_s <= 0))):
             raise ValueError("invalid servo timing")
         self.arm, self.policy, self.hz, self.K = arm, policy, hz, execution_horizon
         self.max_steps, self.lift_margin = max_steps, lift_margin_m
-        self.sleep = sleep
+        self.close_threshold, self.hold_tail_s, self.pick_timeout_s = close_threshold, hold_tail_s, pick_timeout_s
+        self.sleep, self.clock = sleep, clock
         self.h = helpers  # groot_policy_client module (or a stand-in), imported lazily so tests need no pyzmq
+        self.on_step = on_step
 
     def _helpers(self):
         if self.h is None:
@@ -420,20 +436,38 @@ class GrootPicker:
             self.h = h
         return self.h
 
+    def _with_hold(self, times: list[float], pts: list[list[float]]) -> tuple[list[float], list[list[float]]]:
+        if self.hold_tail_s <= 0 or not times:
+            return times, pts
+        t_end = min(2.9, times[-1] + self.hold_tail_s)
+        if t_end <= times[-1] + 1e-3:
+            return times, pts
+        return [*times, t_end], [*pts, pts[-1]]
+
     def pick(self, color: str) -> PickResult:
         h, arm, cell = self._helpers(), self.arm, self.arm.cell
         box = None if arm.lim.box_min is None else (arm.lim.box_min, arm.lim.box_max)
+        follow_limit = float(getattr(h, "MAX_FOLLOW_ERR", 0.09)) * 2.0
         dt, task = 1.0 / self.hz, self.PROMPT.format(color=color)
         arm.gripper_open()
         arm.require_grip(False)
+        t_start = self.clock()
         step, grip_cmd, closed_at_z = 0, 0.0, None
-        servo_on = False
+        servo_on, timed_out = False, False
         try:
             while step < self.max_steps:
                 arm.guard()
-                q = arm.q()
+                if self.pick_timeout_s is not None and self.clock() - t_start >= self.pick_timeout_s:
+                    timed_out = True
+                    break
+                st = cell.state()
+                if st.get("mode") != "ready":
+                    raise SafetyError(f"robot mode {st.get('mode')!r} during pick")
+                q = np.array(st["position"], dtype=float)
                 grip = h.gripper_01(cell)
+                t_call = self.clock()
                 action, _ = self.policy.get_action(h.build_obs(cell, q, grip, task))
+                lat_s = self.clock() - t_call
                 arm.guard()
                 joints, grips = np.asarray(action["arm"], float), np.asarray(action["gripper"], float)
                 n = min(self.K, self.max_steps - step)
@@ -443,7 +477,7 @@ class GrootPicker:
                     raise SafetyError("invalid policy action")
                 # End the batch at the first close request, before any predicted lift.
                 if grip_cmd < 0.5:
-                    close = np.flatnonzero(grips[0, :n, 0] > 0.6)
+                    close = np.flatnonzero(grips[0, :n, 0] >= self.close_threshold)
                     if close.size:
                         n = int(close[0]) + 1
                 chunk, gr = joints[0, :n], grips[0, :n, 0]
@@ -459,24 +493,46 @@ class GrootPicker:
                     cell.servo_start()
                     servo_on = True
                 arm.guard()
-                cell.servo(times, pts)
-                # Servo batches are queued. Wait for the commanded endpoint before closing.
-                self.sleep(times[-1])
+                exec_dt = times[-1]
+                s_times, s_pts = self._with_hold(times, pts)
+                cell.servo(s_times, s_pts)
+                # Wait for the commanded motion steps; the hold tail keeps the servo alive while we observe & replan.
+                self.sleep(exec_dt)
                 arm.guard()
-                if gr[-1] > 0.6 and grip_cmd < 0.5:
+                st_after = cell.state()
+                if st_after.get("mode") != "ready":
+                    raise SafetyError(f"robot mode {st_after.get('mode')!r} after servo batch")
+                q_after = np.array(st_after["position"], dtype=float)
+                if float(np.max(np.abs(q_after - np.asarray(pts[-1], float)))) > follow_limit:
+                    raise SafetyError("arm did not follow the policy's servo trajectory")
+                if self.on_step is not None:
+                    self.on_step(step=step, n=n, lat_s=round(lat_s, 3), grip_in=round(grip, 3),
+                                 grip_out=round(float(gr[-1]), 3), tcp_z=round(float(arm.tcp_xyz()[2]), 4))
+                if gr[-1] >= self.close_threshold and grip_cmd < 0.5:
+                    # Refresh a 2.9 s stationary hold so the cell's 1 s servo watchdog survives blocking gripper_close().
+                    cell.servo([2.9], [pts[-1]])
                     arm.gripper_close()
                     grip_cmd, closed_at_z = 1.0, float(arm.tcp_xyz()[2])
                 step += n
                 if closed_at_z is not None and float(arm.tcp_xyz()[2]) >= closed_at_z + self.lift_margin:
                     break
+        except BaseException:
+            if servo_on:
+                try:
+                    cell.servo_stop()
+                except Exception:
+                    pass
+                servo_on = False
+            raise
         finally:
             if servo_on:
                 cell.servo_stop()
         if closed_at_z is None:
-            return PickResult(False, "policy never closed the gripper", step)
-        if float(arm.tcp_xyz()[2]) < closed_at_z + self.lift_margin and cell.gripper_state().get("grip_detected"):
+            return PickResult(False, "pick timeout" if timed_out else "policy never closed the gripper", step)
+        grip_state = cell.gripper_state()
+        if float(arm.tcp_xyz()[2]) < closed_at_z + self.lift_margin and grip_state.get("grip_detected"):
             raise SafetyError("policy ended holding a piece without confirming lift")
-        held = bool(cell.gripper_state().get("grip_detected"))
+        held = bool(grip_state.get("grip_detected"))
         return PickResult(held, "" if held else "gripper closed on nothing", step)
 
 
@@ -888,7 +944,118 @@ def load_box(arg) -> tuple[np.ndarray, np.ndarray] | None:
     return lo, hi
 
 
+def load_dotenv(path: Path | None = None) -> None:
+    """Populate unset environment variables from a local .env file (never overwrites exported values)."""
+    env_path = path or (REPO / ".env")
+    if not env_path.exists():
+        return
+    for raw in env_path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key, val = key.strip(), val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key:
+            os.environ.setdefault(key, val)
+
+
+def run_check_only(cell, arm: Arm, stations: Stations, box, policy, need: dict[str, int],
+                   args: argparse.Namespace) -> int:
+    """Read-only readiness check against the live cell and live GR00T server. Never moves the arm."""
+    import groot_policy_client as gpc  # noqa: PLC0415
+
+    report: dict = {"live_ready": True, "blockers": []}
+    st = cell.state()
+    gs = cell.gripper_state()
+    q = np.array(st["position"], dtype=float)
+    report["cell"] = {
+        "host": args.host,
+        "mode": st.get("mode"),
+        "moving": bool(st.get("moving")),
+        "position_rad": np.round(q, 4).tolist(),
+        "tcp_xyz_m": np.round(arm.tcp_xyz(), 4).tolist(),
+        "tool_offset_m": np.round(arm.offset[:3, 3], 4).tolist(),
+        "gripper_width_m": None if not np.isfinite(gs.get("width", float("nan"))) else round(float(gs["width"]), 4),
+        "gripper_01": round(gpc.gripper_01(cell), 3),
+        "grip_detected": bool(gs.get("grip_detected")),
+    }
+    if st.get("mode") != "ready":
+        report["blockers"].append(f"robot mode is {st.get('mode')!r} (must be 'ready')")
+
+    cams = {}
+    for cam in (gpc.CAM_OVERHEAD, gpc.CAM_WRIST):
+        t0 = time.monotonic()
+        raw = np.asarray(cell.image_array(cam))
+        fmt = gpc.format_camera_frame(raw, cam)
+        cams[cam] = {
+            "raw_shape": list(raw.shape),
+            "policy_shape": list(fmt.shape),
+            "read_s": round(time.monotonic() - t0, 3),
+        }
+    report["cameras"] = cams
+
+    if policy is not None:
+        first_color = next(iter(need))
+        task = GrootPicker.PROMPT.format(color=first_color)
+        t0 = time.monotonic()
+        obs = gpc.build_obs(cell, q, gpc.gripper_01(cell), task)
+        t_obs = time.monotonic() - t0
+        t1 = time.monotonic()
+        act, _ = policy.get_action(obs)
+        t_pol = time.monotonic() - t1
+        arm_act = np.asarray(act["arm"], float)
+        gr_act = np.asarray(act["gripper"], float)
+        d0 = float(np.max(np.abs(arm_act[0, 0] - q)))
+        report["vla"] = {
+            "server": args.groot_server,
+            "task": task,
+            "obs_s": round(t_obs, 3),
+            "policy_s": round(t_pol, 3),
+            "arm_shape": list(arm_act.shape),
+            "gripper_shape": list(gr_act.shape),
+            "first_jump_deg": round(math.degrees(d0), 2),
+            "gripper_range": [round(float(gr_act.min()), 3), round(float(gr_act.max()), 3)],
+        }
+        if not (np.isfinite(arm_act).all() and np.isfinite(gr_act).all()):
+            report["blockers"].append("VLA returned non-finite actions")
+        if d0 > gpc.MAX_FIRST_STEP_RAD:
+            report["blockers"].append(
+                f"VLA first action is {math.degrees(d0):.1f} deg from current arm pose "
+                f"(limit {math.degrees(gpc.MAX_FIRST_STEP_RAD):.0f} deg; move to hover pose first)"
+            )
+
+    problems = arm.preflight()
+    report["preflight_problems"] = problems
+    report["blockers"].extend(problems)
+    report["config"] = {
+        "workspace_box": box is not None,
+        "stations_calibrated": stations.calibrated,
+        "inspect_pose_set": stations.inspect_xyz is not None,
+        "overhead_homography": HOMOGRAPHY_FILE.exists(),
+        "atlas_configs": {c: (args.atlas_root / c / "config.json").exists() for c in COLORS},
+    }
+    if box is None:
+        report["blockers"].append("missing config/workspace_box.json (or --box)")
+    if not stations.calibrated:
+        report["blockers"].append("config/stations.json missing measured bin positions/heights")
+    if stations.inspect_xyz is None:
+        report["blockers"].append("config/stations.json missing inspect_xyz")
+    if args.vision != "none" and not HOMOGRAPHY_FILE.exists():
+        report["blockers"].append("missing config/overhead_homography.json (run scripts/calibrate_overhead.py)")
+    if args.inspector == "atlas":
+        missing_atlas = [c for c, ok in report["config"]["atlas_configs"].items() if not ok]
+        if missing_atlas:
+            report["blockers"].append(f"missing atlas configs under {args.atlas_root}: {', '.join(missing_atlas)}")
+
+    report["live_ready"] = not report["blockers"]
+    print(json.dumps(report, indent=2))
+    return 0 if report["live_ready"] else 1
+
+
 def main(argv=None) -> int:
+    load_dotenv()
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--instruction", required=True, help='the colour recipe, e.g. "3 blue, 1 black, 1 beige"')
     ap.add_argument("--vision", choices=("auto", "camera", "none"), default="auto",
@@ -896,16 +1063,26 @@ def main(argv=None) -> int:
                          "positions + our own tally. auto: camera when calibrated")
     ap.add_argument("--sim", action="store_true", help="pure simulation: no network, scripted picker, null inspector")
     ap.add_argument("--execute", action="store_true", help="really move the arm (default: dry run on the live cell, nothing sent)")
+    ap.add_argument("--check-only", action="store_true",
+                    help="read-only check of live cell, cameras, GR00T server, preflight and configs; moves nothing")
     ap.add_argument("--picker", choices=("groot", "scripted"), default="groot")
     ap.add_argument("--inspector", choices=("atlas", "http", "none"), default="atlas")
     ap.add_argument("--atlas-root", type=Path, default=REPO / "captures" / "defect-baselines")
-    ap.add_argument("--groot-server", default="127.0.0.1:5555")
+    ap.add_argument("--groot-server", default=os.environ.get("GROOT_SERVER", "127.0.0.1:5558"),
+                    help="GR00T server host:port (env GROOT_SERVER, default 127.0.0.1:5558)")
+    ap.add_argument("--groot-timeout", type=float, default=15.0, help="GR00T request timeout (s)")
+    ap.add_argument("--execution-horizon", type=int, default=8, help="steps executed per GR00T action chunk")
+    ap.add_argument("--max-pick-steps", type=int, default=900, help="max 15 Hz policy steps per pick attempt")
+    ap.add_argument("--close-threshold", type=float, default=0.30,
+                    help="gripper 0..1 command above which GrootPicker closes (default 0.30)")
     ap.add_argument("--inspector-url", default="http://127.0.0.1:8090")
     ap.add_argument("--host", default=os.environ.get("CELL_HOST", "192.168.252.40"))
     ap.add_argument("--box", type=float, nargs=6, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"))
     ap.add_argument("--time-limit", type=float, default=600.0)
     ap.add_argument("--run-dir", default=None, help="default runs/<timestamp>")
     args = ap.parse_args(argv)
+    if args.execute and args.check_only:
+        ap.error("--execute and --check-only cannot be combined")
     if args.execute and (args.sim or args.picker != "groot" or args.inspector == "none"):
         ap.error("--execute requires the live GR00T picker and an atlas or HTTP inspector")
     if not math.isfinite(args.time_limit) or args.time_limit <= 0:
@@ -934,7 +1111,7 @@ def main(argv=None) -> int:
     else:
         token = os.environ.get("CELL_TOKEN", "").strip()
         if not token:
-            ap.error("set CELL_TOKEN")
+            ap.error("set CELL_TOKEN (or add it to .env)")
         from cell_api import Cell  # noqa: PLC0415
 
         live = Cell(args.host, token, timeout_s=10.0)
@@ -950,11 +1127,15 @@ def main(argv=None) -> int:
             if input("Someone at the emergency stop and the area clear? Enter to start, anything else + Enter quits: ").strip():
                 return 0
             cell = live
+        elif args.check_only:
+            cell = live
         else:
             from fake_cell import FakeCell  # noqa: PLC0415
 
-            cell = FakeCell(live.state()["position"], real=live)
-            print("DRY RUN: reads the live cell (state, cameras, policy); every motion is simulated, nothing is sent.")
+            st_live = live.state()
+            cell = FakeCell(st_live["position"], real=live)
+            print(f"DRY RUN: reads the live cell (mode={st_live.get('mode')!r}, cameras, policy); "
+                  "every motion is simulated, nothing is sent.")
         try:
             from motion_primitives import MotionPrimitives  # noqa: PLC0415
 
@@ -964,42 +1145,68 @@ def main(argv=None) -> int:
 
     limits = SafetyLimits(None if box is None else box[0], None if box is None else box[1])
     arm = Arm(cell, stations, limits, prim)
-    if args.picker == "groot":
-        from groot_policy_client import PolicyClient  # noqa: PLC0415
-
-        host, port = args.groot_server.rsplit(":", 1)
-        policy = PolicyClient(host=host, port=int(port), timeout_ms=5000, api_token=os.environ.get("GROOT_API_TOKEN"))
-        if not policy.ping():
-            sys.exit("GR00T server does not answer: is the SSH tunnel up (docs/inference.md)?")
-        picker: PickPolicy = GrootPicker(arm, policy)
-    else:
-        picker = ScriptedPicker(arm)
-    if args.inspector == "atlas":
-        from atlas_inspector import AtlasInspector
-        inspector: Inspector = AtlasInspector(cell, args.atlas_root, run_dir / "inspection")
-    elif args.inspector == "http":
-        inspector = HttpInspector(cell, args.inspector_url)
-    else:
-        inspector = NullInspector()
-
-    scenes = None  # None: KittingRun's own bookkeeping (nominal boxes + tally)
-    if not args.sim and (args.vision == "camera" or (args.vision == "auto" and HOMOGRAPHY_FILE.exists())):
-        from scene_perception import CameraScene, PixelToTable  # noqa: PLC0415
-
-        scenes = CameraScene(cell, stations, PixelToTable.load())
-    elif not args.sim:
-        print("NO VISION: using nominal box positions and our own piece tally (dry run only).")
-
-    stop = threading.Event()
-    log = EventLog(run_dir)
-    cfg = RunConfig(time_limit_s=args.time_limit, require_inspect_pose=args.execute)
-    run = KittingRun(arm, picker, inspector, need, cfg, log, stop, scenes=scenes)
+    policy = None
     try:
-        result = run.run()
+        if args.picker == "groot":
+            from groot_policy_client import PolicyClient  # noqa: PLC0415
+
+            host, port = args.groot_server.rsplit(":", 1)
+            policy = PolicyClient(
+                host=host,
+                port=int(port),
+                timeout_ms=int(args.groot_timeout * 1000),
+                api_token=os.environ.get("GROOT_API_TOKEN"),
+            )
+            if not policy.ping():
+                detail = f" ({policy.last_error})" if policy.last_error else ""
+                sys.exit(
+                    f"GR00T server at {args.groot_server} did not answer{detail}: "
+                    f"check SSH tunnel (ssh -F ~/.brev/ssh_config -N -L {port}:127.0.0.1:{port} groot-inference) "
+                    f"and GROOT_API_TOKEN"
+                )
+        if args.check_only:
+            return run_check_only(cell, arm, stations, box, policy, need, args)
+
+        stop = threading.Event()
+        log = EventLog(run_dir)
+        try:
+            if args.picker == "groot":
+                picker: PickPolicy = GrootPicker(
+                    arm,
+                    policy,
+                    execution_horizon=args.execution_horizon,
+                    max_steps=args.max_pick_steps,
+                    close_threshold=args.close_threshold,
+                    on_step=lambda **d: log.event("vla_step", **d),
+                )
+            else:
+                picker = ScriptedPicker(arm)
+            if args.inspector == "atlas":
+                from atlas_inspector import AtlasInspector
+                inspector: Inspector = AtlasInspector(cell, args.atlas_root, run_dir / "inspection")
+            elif args.inspector == "http":
+                inspector = HttpInspector(cell, args.inspector_url)
+            else:
+                inspector = NullInspector()
+
+            scenes = None  # None: KittingRun's own bookkeeping (nominal boxes + tally)
+            if not args.sim and (args.vision == "camera" or (args.vision == "auto" and HOMOGRAPHY_FILE.exists())):
+                from scene_perception import CameraScene, PixelToTable  # noqa: PLC0415
+
+                scenes = CameraScene(cell, stations, PixelToTable.load())
+            elif not args.sim:
+                print("NO VISION: using nominal box positions and our own piece tally (dry run only).")
+
+            cfg = RunConfig(time_limit_s=args.time_limit, require_inspect_pose=args.execute)
+            run = KittingRun(arm, picker, inspector, need, cfg, log, stop, scenes=scenes)
+            result = run.run()
+        finally:
+            log.close()
+        print(json.dumps(result.__dict__, indent=1))
+        return 0 if result.success else 1
     finally:
-        log.close()
-    print(json.dumps(result.__dict__, indent=1))
-    return 0 if result.success else 1
+        if policy is not None:
+            policy.close()
 
 
 if __name__ == "__main__":

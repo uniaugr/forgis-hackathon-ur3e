@@ -11,27 +11,34 @@ The cell gateway is only reachable from the event Wi-Fi, so the laptop is the br
 
 ## Box
 `groot-inference`: RTX 6000 Ada 46 GB, $0.89/h (Brev, massedcompute). GR00T installed by `scripts/setup_groot_trainer.sh`.
-Checkpoint: `~/forgis/checkpoints/a100_2k/checkpoint-2000` (2000-step sanity run on sim_snapshot_1; replace with the real one).
+Live server on the box: `~/forgis/checkpoints/ur3_strict_2k/checkpoint-2000` on `127.0.0.1:5558` (trained on real UR3 episodes `ur3_strict`; `pairs640_3k/checkpoint-3000` is also staged under `~/forgis/checkpoints/`).
 
 ## Run
 ```bash
 # on the box (already running if you did the setup); binds 127.0.0.1 only, token in ~/.groot_server_token
-bash scripts/serve_groot_policy.sh [checkpoint_dir]        # log: ~/serve.log
+PORT=5558 bash scripts/serve_groot_policy.sh ~/forgis/checkpoints/ur3_strict_2k/checkpoint-2000
 
-# on the laptop
-ssh -N -L 5555:127.0.0.1:5555 groot-inference               # leave open
-export GROOT_API_TOKEN=$(ssh groot-inference cat ~/.groot_server_token)
-uv run --with pyzmq --with msgpack --with msgpack-numpy python scripts/groot_policy_client.py \
-    --task "pick a blue terminal block and lift it"          # DRY RUN: reads the cell, asks the policy, moves nothing
-# real motion (needs config/workspace_box.json and someone at the emergency stop):
-... scripts/groot_policy_client.py --task "..." --execute
+# on the laptop (terminal 1: keep tunnel open)
+bash scripts/run_groot_tunnel.sh 5558
+
+# on the laptop (terminal 2)
+export GROOT_API_TOKEN="$(ssh -F ~/.brev/ssh_config groot-inference cat ~/.groot_server_token)"
+# Read-only check against the live cell + live GR00T server (moves nothing):
+uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beige" --check-only
+# Standalone policy client dry run (moves nothing):
+uv run python scripts/groot_policy_client.py --task "pick a blue terminal block and lift it"
+# Real motion (needs config/workspace_box.json, calibrated stations/homography, atlas, and someone at the e-stop):
+uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beige" --execute
 ```
-The task must be one of the trained prompts (blue / black / beige "pick a ... terminal block and lift it").
+The task must be one of the trained prompts (blue / black / beige `"pick a ... terminal block and lift it"`).
 
-## Contract (checked against the live server)
+## Contract (checked against the live server on `groot-inference:5558` and live `UR3_1`)
 - Obs: `video.overhead` + `video.wrist` `(1,1,480,640,3) uint8 RGB`; `state.arm (1,1,6)` rad, `state.gripper (1,1,1)` 0 open..1 closed;
   `language.annotation.human.task_description [[prompt]]`.
+- **Camera framing**: `groot_policy_client.format_camera_frame()` matches the cell's dataset recorder (`cam2` full-sensor `2840x2840` is cropped to the centred `2240x1680` ROI before resizing to `640x480`; `cam1` `1280x720` is centre-cropped to `960x720` 4:3 before resizing to `640x480`). Both cameras are fetched in parallel (~0.41 s).
 - Action: `arm (1,16,6)` **absolute** joint targets (rad), `gripper (1,16,1)` 0..1 absolute. 15 Hz.
+- **Gripper close threshold**: `0.30` (real `ur3_strict` closed-on-block readings span `0.36..0.79`, while open is `0.00..0.004`).
+- **Servo timing**: total `observe + get_action` over Wi-Fi + SSH tunnel is ~0.98–1.25 s, which exceeds `cell_api`'s 1 s servo watchdog if batches end bare. Both `GrootPicker` and `groot_policy_client.py` append a 2.0 s stationary hold tail (capped at 2.9 s) to each batch and send a fresh 2.9 s stationary hold right before blocking `gripper_close()`.
 - Why a token + tunnel: the protocol has no TLS and sends the token in clear, so the port is never public.
 - The stock `run_gr00t_server.py` has no `--api-token`; `scripts/groot_serve.py` adds it (token from env, not argv).
 

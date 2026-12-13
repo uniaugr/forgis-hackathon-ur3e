@@ -83,13 +83,17 @@ and detailed scores are saved in the run's `inspection/` folder. The older HTTP 
 
 ## Run
 ```bash
-python scripts/kitting_pipeline.py --sim --instruction "3 blue, 1 black, 1 beige"       # pure simulation, no network
-CELL_TOKEN=... python scripts/kitting_pipeline.py --instruction "..." --picker groot --inspector atlas   # DRY RUN, live reads only
-CELL_TOKEN=... python scripts/kitting_pipeline.py --instruction "..." --execute                         # moves the arm
+bash scripts/run_groot_tunnel.sh 5558                                                        # terminal 1: tunnel to groot-inference
+export GROOT_API_TOKEN="$(ssh -F ~/.brev/ssh_config groot-inference cat ~/.groot_server_token)"
+uv run python scripts/kitting_pipeline.py --sim --instruction "3 blue, 1 black, 1 beige"     # pure simulation, no network
+uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beige" --check-only  # live read-only preflight + VLA probe
+uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beige"           # DRY RUN, live reads only
+uv run python scripts/kitting_pipeline.py --instruction "3 blue, 1 black, 1 beige" --execute # moves the arm
 ```
+`--groot-server` defaults to `$GROOT_SERVER` or `127.0.0.1:5558` (the live `groot-inference` port), and `.env` is auto-loaded when present. `GrootPicker` uses a 2.0 s stationary servo hold tail (capped at 2.9 s) plus a fresh 2.9 s hold before `gripper_close()`, a 0.30 gripper close threshold (real `ur3_strict` blocks close to 0.36..0.79), and a 900-step / 90 s pick budget.
 `--execute` needs: `config/workspace_box.json`, `config/stations.json` (incl. `inspect_xyz`), `config/overhead_homography.json`,
 the GR00T picker, the atlas or HTTP inspector and someone at the emergency stop. The station file must include
-`source_xy`, `kit_xy`, `reject_xy`, `source_floor_z`, `source_top_z`, `kit_top_z`, `reject_top_z` and `inspect_xyz` for execution. Dry run simulates every motion on a virtual copy of the arm (`scripts/fake_cell.py`).
+`source_xy`, `kit_xy`, `reject_xy`, `source_floor_z`, `source_top_z`, `kit_top_z`, `reject_top_z` and `inspect_xyz` for execution. Dry run simulates every motion on a virtual copy of the arm (`scripts/fake_cell.py`, using the live cell's real `capabilities()` joint limits and fitted tool offset).
 Outputs: `runs/<ts>/events.jsonl` and `runs/<ts>/status.json` (phase, counts, elapsed; poll it from a UI).
 
 ## Open questions / before the first real run

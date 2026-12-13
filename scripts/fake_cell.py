@@ -45,8 +45,15 @@ class FakeCell:
         grasp_z_max: float = 0.10,
     ) -> None:
         self.q = np.array(q0, dtype=float)
-        self.offset = ik.tool_z_offset(tool_length_m)
         self.real = real
+        self._caps = real.capabilities() if real is not None and hasattr(real, "capabilities") else None
+        if real is not None and hasattr(real, "state"):
+            st0 = real.state()
+            self.offset = kin.tool_offset(np.array(st0["position"], dtype=float), st0["tcp_pose"])
+        else:
+            self.offset = ik.tool_z_offset(tool_length_m)
+        self._jmin = np.array(self._caps["joint_min"], dtype=float) if self._caps else np.full(6, -2 * math.pi)
+        self._jmax = np.array(self._caps["joint_max"], dtype=float) if self._caps else np.full(6, 2 * math.pi)
         self.block_width_m = block_width_m
         self._scripted = iter(grasp_results) if grasp_results is not None else None
         self.crate_xy = None if crate_xy is None else np.asarray(crate_xy, dtype=float)
@@ -62,6 +69,8 @@ class FakeCell:
 
     # ------------------------------------------------------------------ reads
     def capabilities(self) -> dict:
+        if self._caps is not None:
+            return dict(self._caps)
         return {
             "joint_names": JOINT_NAMES,
             "joint_min": [-2 * math.pi] * 6,
@@ -93,7 +102,7 @@ class FakeCell:
     # ------------------------------------------------------------------ moves
     def _check_joints(self, q) -> np.ndarray:
         q = np.asarray(q, dtype=float)
-        if q.shape != (6,) or not np.all(np.isfinite(q)) or np.any(np.abs(q) > 2 * math.pi):
+        if q.shape != (6,) or not np.all(np.isfinite(q)) or np.any(q < self._jmin) or np.any(q > self._jmax):
             raise CellError(f"refused: joints out of range {q}")
         return q
 
@@ -105,7 +114,7 @@ class FakeCell:
     def move_l(self, pose, speed: float = 0.0, acceleration: float = 0.0) -> str:
         T = kin.pose_to_T(pose)
         try:
-            self.q = ik.solve(T, self.offset, self.q)
+            self.q = ik.solve(T, self.offset, self.q, self._jmin, self._jmax)
         except ik.IKError as exc:
             raise CellError(f"refused: {exc}") from exc
         self.log.append(("move_l", list(pose)))
