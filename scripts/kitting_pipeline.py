@@ -1323,7 +1323,7 @@ class VisionScrambler:
         self,
         arm: Arm,
         log: EventLog,
-        contact_z: float = 0.008,
+        contact_z: float = 0.002,
         approach_z: float = 0.080,
         stroke_m: float = 0.07,
         speed: float = 0.04,
@@ -1459,7 +1459,7 @@ class VisionScrambler:
                 pre_z = max(contact_z + 0.016, 0.022)
                 self.arm.line_to((*start_xy, pre_z), yaw=yaw, what="scramble pre-contact", speed=self.speed)
                 fz0 = VisionIKPicker._wrench_fz(self.arm.cell)
-                step_zs = [z for z in (0.014, 0.011, 0.008) if contact_z + 0.0005 < z < pre_z] + [contact_z]
+                step_zs = [z for z in (0.014, 0.011, 0.008, 0.005) if contact_z + 0.0005 < z < pre_z] + [contact_z]
                 step_speed = min(self.speed, 0.025)
             else:
                 step_zs = [contact_z]
