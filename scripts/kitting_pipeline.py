@@ -501,10 +501,16 @@ class VisionIKPicker:
         arm.line_to((*target.xy, grasp_z), yaw=yaw, what="vision pick: descend", speed=self.descent_speed)
         g = arm.gripper_close()
         arm.line_to((*target.xy, st.travel_z), yaw=yaw, what="vision pick: lift", speed=self.lift_speed)
-        held = bool(g.get("grip_detected"))
+        g_after = arm.cell.gripper_state()
+        w_after = g_after.get("width")
+        held = bool(g_after.get("grip_detected")) and (
+            w_after is None or not math.isfinite(w_after) or float(w_after) >= 0.004
+        )
         if not held:
             self._failed_xy.append((color, float(target.xy[0]), float(target.xy[1])))
-        return PickResult(held, "vision-IK pick" if held else "vision-IK missed grasp", 0)
+            why = "vision-IK slipped during lift" if g.get("grip_detected") else "vision-IK missed grasp"
+            return PickResult(False, why, 0)
+        return PickResult(True, "vision-IK pick", 0)
 
 
 class FallbackPicker:
