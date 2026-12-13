@@ -465,6 +465,7 @@ class VisionIKPicker:
         low_z = max(st.transfer_min_z + 0.003, 0.150)
         if low_z < st.hover_z - 0.002:
             approach_zs.append(low_z)
+        in_crate_z = 0.080
         for target in ordered:
             # Prefer aligning jaws across the block's narrow axis (target.yaw / +pi); only fall back to st.yaw if unreachable.
             aligned_yaws = sorted(
@@ -472,6 +473,7 @@ class VisionIKPicker:
                 key=lambda y: abs(float(ik.wrap_pi(y - cur_yaw))),
             )
             yaws = [*aligned_yaws, st.yaw]
+            # 1. Try direct high approach (above the crate rim).
             for approach_z in approach_zs:
                 for yaw in yaws:
                     try:
@@ -479,7 +481,21 @@ class VisionIKPicker:
                         arm.check_path([q_top], "vision pick: approach")
                         down_path = ik.plan_line(q_top, ik.tool_down_T((*target.xy, grasp_z), yaw), arm.offset, arm.jmin, arm.jmax)
                         arm.check_path(down_path, "vision pick: descend")
-                        return target, yaw, grasp_z, approach_z
+                        return target, yaw, grasp_z, approach_z, False
+                    except (ik.IKError, SafetyError):
+                        continue
+            # 2. Far-half crate fallback: descend at crate centre to in_crate_z (0.08 m), then slide inside crate.
+            if in_crate_z > grasp_z + 0.02:
+                for yaw in yaws:
+                    try:
+                        q_src_top = ik.solve(ik.tool_down_T((*source_xy, st.hover_z), yaw), arm.offset, q_now, arm.jmin, arm.jmax)
+                        p_enter = ik.plan_line(q_src_top, ik.tool_down_T((*source_xy, in_crate_z), yaw), arm.offset, arm.jmin, arm.jmax)
+                        arm.check_path(p_enter, "vision pick: enter crate")
+                        p_slide = ik.plan_line(p_enter[-1], ik.tool_down_T((*target.xy, in_crate_z), yaw), arm.offset, arm.jmin, arm.jmax)
+                        arm.check_path(p_slide, "vision pick: in-crate slide")
+                        p_down = ik.plan_line(p_slide[-1], ik.tool_down_T((*target.xy, grasp_z), yaw), arm.offset, arm.jmin, arm.jmax)
+                        arm.check_path(p_down, "vision pick: descend")
+                        return target, yaw, grasp_z, in_crate_z, True
                     except (ik.IKError, SafetyError):
                         continue
         return None
@@ -489,7 +505,8 @@ class VisionIKPicker:
         chosen = self._select_candidate(color)
         if chosen is None:
             return PickResult(False, f"no reachable {color} piece detected for vision-IK pick", 0)
-        target, yaw, grasp_z, approach_z = chosen
+        target, yaw, grasp_z, approach_z, via_center = chosen
+        source_xy = self._scene.source_xy if self._scene is not None else st.source_xy
         if self.on_event is not None:
             self.on_event(
                 "vision_pick_target",
@@ -498,14 +515,20 @@ class VisionIKPicker:
                 yaw_deg=round(math.degrees(yaw), 1),
                 grasp_z=round(grasp_z, 4),
                 approach_z=round(approach_z, 4),
+                via_center=via_center,
                 clump=target.estimated_count,
             )
         arm.gripper_open()
         arm.require_grip(False)
-        # Already above the crate at hover: transfer directly to (target.xy, approach_z) >= transfer_min_z.
-        if arm.is_tool_down() and arm.tcp_xyz()[2] < st.transfer_min_z - 0.005:
-            arm.line_to((*arm.tcp_xyz()[:2], st.hover_z), yaw=ik.tool_yaw(arm.tcp_T()), what="vision pick: rise")
-        arm.joint_to_pose((*target.xy, approach_z), yaw=yaw, what="vision pick: approach")
+        if via_center:
+            arm.joint_to_pose((*source_xy, st.hover_z), yaw=yaw, what="vision pick: align at crate centre")
+            arm.line_to((*source_xy, approach_z), yaw=yaw, what="vision pick: enter crate", speed=self.lift_speed)
+            arm.line_to((*target.xy, approach_z), yaw=yaw, what="vision pick: in-crate slide", speed=self.lift_speed)
+        else:
+            # Already above the crate at hover: transfer directly to (target.xy, approach_z) >= transfer_min_z.
+            if arm.is_tool_down() and arm.tcp_xyz()[2] < st.transfer_min_z - 0.005:
+                arm.line_to((*arm.tcp_xyz()[:2], st.hover_z), yaw=ik.tool_yaw(arm.tcp_T()), what="vision pick: rise")
+            arm.joint_to_pose((*target.xy, approach_z), yaw=yaw, what="vision pick: approach")
         try:
             arm.line_to((*target.xy, grasp_z), yaw=yaw, what="vision pick: descend", speed=self.descent_speed)
         except Exception as exc:
@@ -521,6 +544,9 @@ class VisionIKPicker:
                 raise
         g = arm.gripper_close()
         arm.line_to((*target.xy, approach_z), yaw=yaw, what="vision pick: lift", speed=self.lift_speed)
+        if via_center:
+            arm.line_to((*source_xy, approach_z), yaw=yaw, what="vision pick: exit slide to centre", speed=self.lift_speed)
+            arm.line_to((*source_xy, st.hover_z), yaw=yaw, what="vision pick: exit crate", speed=self.lift_speed)
         g_after = arm.cell.gripper_state()
         w_after = g_after.get("width")
         held = bool(g_after.get("grip_detected")) and (
