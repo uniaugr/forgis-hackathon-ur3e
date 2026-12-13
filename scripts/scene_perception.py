@@ -461,7 +461,7 @@ def detect_bins_global(
     kit_top_z = float(getattr(nominal_stations, "kit_top_z", 0.095))
     reject_top_z = float(getattr(nominal_stations, "reject_top_z", 0.095))
     source_mid_z = 0.5 * (source_floor_z + source_top_z)
-    piece_z = source_floor_z + 0.018
+    piece_z = 0.008
 
     ws_xy_bins = (
         ((workspace_xy[0][0] - 0.04, workspace_xy[0][1]), (workspace_xy[1][0] + 0.08, workspace_xy[1][1]))
@@ -645,7 +645,7 @@ class CameraScene:
         kit_top_z = float(getattr(self.st, "kit_top_z", 0.095))
         reject_top_z = float(getattr(self.st, "reject_top_z", 0.095))
         source_mid_z = 0.5 * (source_floor_z + source_top_z)
-        piece_z = source_floor_z + 0.018
+        piece_z = 0.008
 
         px = lambda xy, z=source_mid_z: np.array(self.p2t.to_norm_px(*xy, z=z, img_shape=shape)) * (w, h)  # noqa: E731
         # ~ metres -> pixels near the middle of the table: scale from the crate's expected size is not known yet, use H

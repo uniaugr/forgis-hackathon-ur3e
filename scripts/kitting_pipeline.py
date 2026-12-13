@@ -181,7 +181,7 @@ class Stations:
 class SafetyLimits:
     box_min: np.ndarray | None = None  # workspace box (config/workspace_box.json), tool tip, base frame
     box_max: np.ndarray | None = None
-    min_tool_z: float = 0.012
+    min_tool_z: float = 0.004
     joint_move_speed: float = 0.5  # rad/s for move_j transfers
     line_speed: float = 0.10  # m/s for move_l paths
 
@@ -434,9 +434,8 @@ class VisionIKPicker:
         self._scene = scene
 
     def _effective_grasp_z(self) -> float:
-        st = self.arm.st
-        z = (st.source_floor_z + 0.018) if self.grasp_z is None else float(self.grasp_z)
-        return max(z, self.arm.lim.min_tool_z + 0.002)
+        z = 0.008 if self.grasp_z is None else float(self.grasp_z)
+        return max(z, self.arm.lim.min_tool_z + 0.001)
 
     def _failed_near(self, color: str, xy: tuple[float, float]) -> bool:
         return any(
@@ -463,10 +462,12 @@ class VisionIKPicker:
             ),
         )
         for target in ordered:
-            yaws = sorted(
-                (float(ik.wrap_pi(target.yaw)), float(ik.wrap_pi(target.yaw + math.pi)), st.yaw),
+            # Prefer aligning jaws across the block's narrow axis (target.yaw / +pi); only fall back to st.yaw if unreachable.
+            aligned_yaws = sorted(
+                (float(ik.wrap_pi(target.yaw)), float(ik.wrap_pi(target.yaw + math.pi))),
                 key=lambda y: abs(float(ik.wrap_pi(y - cur_yaw))),
             )
+            yaws = [*aligned_yaws, st.yaw]
             transit_z = max(st.hover_z, st.travel_z)
             for yaw in yaws:
                 try:
