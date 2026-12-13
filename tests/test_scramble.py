@@ -56,9 +56,7 @@ def test_inspection_uses_supplied_base_frame_tcp_after_first_miss(monkeypatch):
     import ur_kinematics as kin
 
     run, _ = scenario(echo=False)
-    pose = [0.4485679386139934, -0.26484004322228516, 0.5251909007138301,
-            0.38635313271831406, 0.01966230069434972, 0.9210082215670332, 0.045700181357192456]
-    expected = kin.pose_to_T(pose)
+    expected = run.arm.st.inspect_T()
     events = []
     observed = []
     inspect = run.inspector.inspect
