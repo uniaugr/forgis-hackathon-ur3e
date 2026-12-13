@@ -78,3 +78,13 @@ class MotionPrimitives:
             raise ValueError(f"Unknown pose {name!r}. Available poses: {available}.") from None
 
         return self._cell.move_j(target, speed=speed, acceleration=acceleration)
+
+
+GRASP_CLEAR_JOINTS = (
+    -0.38229591051210576, -1.6758068243609827, -1.439965550099508,
+    -1.5571296850787562, -4.677678887044088, -1.1421049276935022,
+)
+GRASP_CLEAR_POSE = (
+    0.2731140978970241, -0.21759233250793747, 0.14448553329281288,
+    -0.9200635040651518, 0.39075405227719145, -0.01899712908656776, 0.020821340081190347,
+)
