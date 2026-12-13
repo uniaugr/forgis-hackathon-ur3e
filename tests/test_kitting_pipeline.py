@@ -1182,3 +1182,35 @@ def test_droid_groot_picker_falls_back_to_vision_ik_on_miss_and_outage():
     assert res.success, res.reason
     assert res.kit == {"blue": 1, "black": 1}
     assert len(fallbacks) == 1 and fallbacks[0]["primary"] == "groot-droid" and fallbacks[0]["sticky"]
+
+
+def test_reset_on_error_returns_held_piece_to_crate_and_parks_home():
+    st, cell, arm = make()
+
+    class DeadCam1Inspector:
+        def inspect(self, color, needed):
+            raise CellError("image: no answer from cam1's camera node")
+
+    cfg = kp.RunConfig(reset_on_error=True)
+    res = kp.KittingRun(arm, kp.ScriptedPicker(arm), DeadCam1Inspector(), {"blue": 1}, cfg=cfg).run()
+    assert not res.success and "cam1" in res.reason
+    # Held piece was released back over the source crate, gripper is open, and arm is back at home pose.
+    assert not cell.holding and cell.width > 0.08
+    assert len(cell.releases) == 1
+    assert np.allclose(cell.releases[0]["xyz"][:2], st.source_xy, atol=0.01)
+    assert np.allclose(cell.q, HOME, atol=1e-3)
+
+
+def test_reset_on_error_never_moves_when_robot_not_ready():
+    st, cell, arm = make()
+
+    class ProtectiveStopInspector:
+        def inspect(self, color, needed):
+            cell.mode = "protective_stop"
+            raise CellError("protective stop")
+
+    cfg = kp.RunConfig(reset_on_error=True)
+    res = kp.KittingRun(arm, kp.ScriptedPicker(arm), ProtectiveStopInspector(), {"blue": 1}, cfg=cfg).run()
+    assert not res.success
+    # Must NOT open gripper or move arm when mode != "ready"
+    assert cell.holding and len(cell.releases) == 0

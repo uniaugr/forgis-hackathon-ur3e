@@ -1120,6 +1120,7 @@ class RunConfig:
     require_inspect_pose: bool = False  # True for real runs: the held piece must be shown to the head camera
     detect_bins_at_start: bool = False  # True: globally detect all 3 bin centres from cam2 once at startup
     observe_at_hover: bool = False  # True: observe/count pieces from hover over grey box (e.g. wrist cam1)
+    reset_on_error: bool = False  # True: on non-interrupt fault while mode=='ready', drop held piece over crate and park home
 
 
 @dataclass
@@ -1360,6 +1361,34 @@ class KittingRun:
                     except Exception as exc:
                         self._stop_errors.append(f"{name}: {exc}")
 
+    def _safe_reset(self) -> None:
+        """Stop-and-reset fallback on runtime faults (e.g. camera dropout): gently return any held piece to the grey crate,
+        open the gripper, and park at the observe/home pose. Never moves if mode != 'ready' or stop was requested."""
+        arm, cell, st = self.arm, self.arm.cell, self.arm.st
+        if self.stop.is_set():
+            return
+        old_guard = arm.guard
+        arm.guard = lambda: None
+        try:
+            state = cell.state()
+            if state.get("mode") != "ready":
+                self.log.event("reset_skipped", reason=f"mode={state.get('mode')!r}")
+                return
+            gs = cell.gripper_state()
+            w = gs.get("width")
+            holding = bool(gs.get("grip_detected")) or (w is not None and math.isfinite(w) and 0.004 <= float(w) <= 0.080)
+            if holding:
+                arm.go((*st.source_xy, st.hover_z), "reset: return held piece to source crate")
+                arm.gripper_open()
+            elif w is None or not math.isfinite(w) or float(w) < 0.080:
+                arm.gripper_open()
+            self._park_for_overhead()
+            self.log.event("reset_complete", returned_held=holding)
+        except Exception as reset_exc:
+            self.log.event("reset_failed", why=f"{type(reset_exc).__name__}: {reset_exc}")
+        finally:
+            arm.guard = old_guard
+
     def run(self) -> RunResult:
         self.t0 = self.clock()
         self._halt_lock = threading.Lock()
@@ -1393,6 +1422,8 @@ class KittingRun:
             if self._stop_errors:
                 reason += "; stop unconfirmed: " + "; ".join(self._stop_errors)
             self.log.event("abort", why=reason)
+            if self.cfg.reset_on_error and phase == Phase.FAILED and self.picks > 0:
+                self._safe_reset()
             return self._end(phase, False, reason)
         finally:
             finished.set()
@@ -1789,6 +1820,8 @@ def main(argv=None) -> int:
     ap.add_argument("--host", default=os.environ.get("CELL_HOST", "192.168.252.40"))
     ap.add_argument("--box", type=float, nargs=6, metavar=("X0", "Y0", "Z0", "X1", "Y1", "Z1"))
     ap.add_argument("--time-limit", type=float, default=600.0)
+    ap.add_argument("--no-reset-on-error", action="store_true",
+                    help="disable automatic safe reset (return held piece to crate + park home) on mid-run errors")
     ap.add_argument("--run-dir", default=None, help="default runs/<timestamp>")
     args = ap.parse_args(argv)
     if args.groot_server is None:
@@ -1995,6 +2028,7 @@ def main(argv=None) -> int:
                 require_inspect_pose=args.execute,
                 detect_bins_at_start=args.detect_bins and not args.sim,
                 observe_at_hover=(args.observe_camera == "cam1") and not args.sim,
+                reset_on_error=not args.no_reset_on_error,
             )
             run = KittingRun(arm, picker, inspector, need, cfg, log, stop, scenes=scenes, bin_detector=bin_detector)
             result = run.run()
