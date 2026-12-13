@@ -2,6 +2,11 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
+## 2026-12-13 — Calibrated `cam2` hand-eye homography + distortion & multi-plane ray intersection (joseph/pipeline-shell)
+- Saved teammate's ChArUco hand-eye calibration (`0.27 px` train RMS, `1.7–4.2 mm` val) to `config/cam2_calibration.json` and generated `config/overhead_homography.json` via `PixelToTable.from_camera_calibration()`.
+- Upgraded `PixelToTable` in `scripts/scene_perception.py` to support OpenCV undistortion (`cv2.undistortPoints` / `cv2.projectPoints`), exact per-height ray-plane intersection (`z=0.030 m` pieces, `0.069 m` crate, `0.095 m` kit/reject bins, `0.0 m` workspace mask), and automatic `2240×1680` vs `2840×2840` framing while staying drop-in compatible with plain `H`.
+- Verified live TCP `[0.3625, -0.2671, 0.1651]` projects cleanly onto the midpoint between the open gripper jaws in `before_cam2.jpg`, and `0.0000 mm` round-trip error across all `z` planes and both resolutions.
+
 ## 2026-12-13 — Startup global bin detection, wrist-cam piece counting & full pipeline evaluation (joseph/pipeline-shell)
 - Added `detect_bins_global()`, `count_pieces_wrist()`, `WristCameraScene`, and `PixelToTable.from_cam_overhead()` (auto-matching `2840x2840` vs `2240x1680` `cam2` aspect ratio) in `scripts/scene_perception.py`.
 - Wired `--detect-bins`, `--observe-camera cam1|cam2`, and `--homography-from-layout` into `scripts/kitting_pipeline.py` and `run_check_only()`. At startup, `--detect-bins` parks aside once, masks `cam2` to `workspace_box` (filtering off-table clutter like chairs), locates all three bins, preflights them, and locks them into `stations`.

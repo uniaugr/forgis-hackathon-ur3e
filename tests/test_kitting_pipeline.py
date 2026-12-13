@@ -1053,3 +1053,21 @@ def test_count_pieces_wrist_on_real_cam1_frame():
     counts, reliable, notes = sp.count_pieces_wrist(img)
     assert reliable, notes
     assert counts["blue"] >= 4 and counts["beige"] == 2 and counts["black"] >= 3
+
+
+def test_calibrated_overhead_homography_roundtrip_and_multiplane():
+    pytest.importorskip("cv2")
+    p2t = sp.PixelToTable.load(sp.HOMOGRAPHY_FILE)
+    assert p2t.K is not None and p2t.base_from_camera is not None and p2t.image_size == (2240, 1680)
+    for z in (0.0, 0.030, 0.095, 0.127):
+        for shape in ((1680, 2240), (2840, 2840)):
+            u, v = p2t.to_norm_px(0.36, -0.245, z=z, img_shape=shape)
+            x, y = p2t.to_xy(u, v, z=z, img_shape=shape)
+            assert float(np.hypot(x - 0.36, y + 0.245)) < 1e-4
+    # Same pixel mapped at crate rim vs crate floor shows expected camera-tilt parallax (~2.5 cm)
+    xy_floor = p2t.to_xy(0.5, 0.5, z=0.012, img_shape=(1680, 2240))
+    xy_rim = p2t.to_xy(0.5, 0.5, z=0.127, img_shape=(1680, 2240))
+    assert 0.015 < float(np.hypot(xy_rim[0] - xy_floor[0], xy_rim[1] - xy_floor[1])) < 0.040
+    # Pure 3x3 homography matches pinhole projection closely at z=0.030
+    H030 = p2t.homography_at_z(0.030)
+    assert np.allclose(H030, p2t.H, atol=1e-9)
