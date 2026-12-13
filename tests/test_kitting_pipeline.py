@@ -1212,8 +1212,24 @@ def test_reset_on_error_never_moves_when_robot_not_ready():
     cfg = kp.RunConfig(reset_on_error=True)
     res = kp.KittingRun(arm, kp.ScriptedPicker(arm), ProtectiveStopInspector(), {"blue": 1}, cfg=cfg).run()
     assert not res.success
-    # Must NOT open gripper or move arm when mode != "ready"
+    # Must NOT open gripper or move arm when mode != "ready" (when recover_protective_stop is False)
     assert cell.holding and len(cell.releases) == 0
+
+
+def test_reset_on_error_recovers_protective_stop_when_enabled():
+    st, cell, arm = make()
+
+    class ProtectiveStopInspector:
+        def inspect(self, color, needed):
+            cell.mode = "protective_stop"
+            raise CellError("protective stop")
+
+    cfg = kp.RunConfig(reset_on_error=True, recover_protective_stop=True)
+    res = kp.KittingRun(arm, kp.ScriptedPicker(arm), ProtectiveStopInspector(), {"blue": 1}, cfg=cfg).run()
+    assert not res.success
+    assert cell.mode == "ready"
+    assert not cell.holding and cell.width > 0.08
+    assert np.allclose(cell.q, HOME, atol=1e-3)
 
 
 def test_vision_scrambler_closes_jaws_drags_inward_and_retries():

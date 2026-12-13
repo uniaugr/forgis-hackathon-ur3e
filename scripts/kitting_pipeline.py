@@ -1146,7 +1146,8 @@ class RunConfig:
     require_inspect_pose: bool = False  # True for real runs: the held piece must be shown to the head camera
     detect_bins_at_start: bool = False  # True: globally detect all 3 bin centres from cam2 once at startup
     observe_at_hover: bool = False  # True: observe/count pieces from hover over grey box (e.g. wrist cam1)
-    reset_on_error: bool = False  # True: on non-interrupt fault while mode=='ready', drop held piece over crate and park home
+    reset_on_error: bool = False  # True: on non-interrupt fault, drop held piece over crate and park home
+    recover_protective_stop: bool = False  # True: call cell.recover() before safe reset when mode == 'protective_stop'
 
 
 @dataclass
@@ -1507,8 +1508,8 @@ class KittingRun:
                         self._stop_errors.append(f"{name}: {exc}")
 
     def _safe_reset(self) -> None:
-        """Stop-and-reset fallback on runtime faults (e.g. camera dropout): gently return any held piece to the grey crate,
-        open the gripper, and park at the observe/home pose. Never moves if mode != 'ready' or stop was requested."""
+        """Stop-and-reset fallback on runtime faults: optionally recover from protective_stop (never e-stop),
+        lift off contact, return any held piece to the grey crate, open the gripper, and park at observe/home."""
         arm, cell, st = self.arm, self.arm.cell, self.arm.st
         if self.stop.is_set():
             return
@@ -1516,9 +1517,19 @@ class KittingRun:
         arm.guard = lambda: None
         try:
             state = cell.state()
-            if state.get("mode") != "ready":
-                self.log.event("reset_skipped", reason=f"mode={state.get('mode')!r}")
+            mode = state.get("mode")
+            if mode == "protective_stop" and self.cfg.recover_protective_stop:
+                self.log.event("reset_recover", from_mode=mode)
+                cell.recover()
+                time.sleep(0.5)
+                state = cell.state()
+                mode = state.get("mode")
+            if mode != "ready":
+                self.log.event("reset_skipped", reason=f"mode={mode!r}")
                 return
+            # Lift straight up off contact before any lateral move.
+            if arm.is_tool_down() and arm.tcp_xyz()[2] < st.hover_z - 0.01:
+                arm.line_to((*arm.tcp_xyz()[:2], st.hover_z), yaw=ik.tool_yaw(arm.tcp_T()), what="reset: lift off contact")
             gs = cell.gripper_state()
             w = gs.get("width")
             holding = bool(gs.get("grip_detected")) or (w is not None and math.isfinite(w) and 0.004 <= float(w) <= 0.080)
@@ -2177,6 +2188,7 @@ def main(argv=None) -> int:
                 detect_bins_at_start=args.detect_bins and not args.sim,
                 observe_at_hover=(args.observe_camera == "cam1") and not args.sim,
                 reset_on_error=not args.no_reset_on_error,
+                recover_protective_stop=not args.no_reset_on_error,
             )
             scrambler = (
                 VisionScrambler(arm, log)
