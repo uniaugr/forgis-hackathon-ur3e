@@ -78,3 +78,17 @@ Outputs: `runs/<ts>/events.jsonl` and `runs/<ts>/status.json` (phase, counts, el
 - Teach `config/stations.json` (source/kit/reject xy, rim heights, `inspect_xyz`, optional `observe_joints`), calibrate the camera.
 - Reset logic (NEEDS_RESET) is a stub: `NoReset` never resets.
 - Nothing here has moved the real arm. Tests: `tests/test_ur_ik.py`, `tests/test_kitting_pipeline.py` (offline).
+
+## Targeted scrambling experiment (offline only)
+
+Run `python scripts/demo_scramble.py` with NumPy. The demo installs a reset hook on the virtual cell.
+After three failed attempts, it selects a visible, still-needed piece, checks a lower approach and a
+short inward slide with IK, then returns to hover and reobserves. It never closes the gripper during
+the slide. The example beige piece starts 64 mm from the crate centre and ends 14 mm from it.
+The normal picker, inspector and drop handle the next cycle. Hidden targets, blocked sweeps, insufficient
+wall clearance and unreachable paths produce no scramble motion.
+
+This experiment assumes known piece positions, a flat layer, circular footprints and sticking contact
+on the top face. The 50 mm stroke cap and contact height are simulation assumptions. The camera currently
+reports counts only. Live use would require individual piece localisation, measured finger and wall clearance,
+contact monitoring and confirmation of actual displacement. The live reset hook remains disabled.

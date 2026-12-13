@@ -2,6 +2,10 @@
 
 One entry per piece of work: who, what, what we found, what's next. Keep it short.
 
+## 2026-12-13 — Targeted scrambling experiment (Codex, joseph/pipeline-shell)
+- Added a simulation-only reset hook and eight tests. A 50 mm drag brought a visible beige piece into picking
+  range. Ground-truth poses and sticking contact are assumed. No hardware motion or live reset changes.
+
 ## 2026-12-13 — Kitting failure handling (Codex, joseph/pipeline-shell)
 - Added cancellation during blocking moves, grip and release checks, stricter camera and configuration checks,
   bounded reset and inspection retries, and sampled tool clearance on joint transfers.
